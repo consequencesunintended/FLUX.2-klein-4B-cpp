@@ -86,15 +86,15 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: flux2-app-windows-cpu
-          path: C:/flux2
-      - run: ./tests/windows-app.ps1 -App C:/flux2/flux2-app.exe -Shots shots -Full
+          path: full
+      - run: ./tests/windows-app.ps1 -App full/flux2-app.exe -Shots shots -Full
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: full-test-results
           path: |
             shots
-            C:/flux2/output
+            full/output
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
