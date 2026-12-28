@@ -49,6 +49,7 @@ enum {
     ID_STATUS   = 109,
     ID_PROGRESS = 110,
     ID_OPEN     = 111,
+    ID_LOAD     = 112,
 };
 
 enum {
@@ -61,11 +62,12 @@ struct outcome {
     std::wstring device; // what the image was computed on, e.g. "GPU: NVIDIA GeForce RTX 4070"
     fs::path     image; // set after generating
     fs::path     model; // set after downloading
+    bool         loaded = false; // set after loading the model to keep it in memory
 };
 
 static HWND                             g_window;
 static HWND                             g_prompt, g_photo, g_no_photo, g_size, g_gpu, g_generate, g_model, g_download;
-static HWND                             g_status, g_progress, g_open, g_label_prompt, g_label_size, g_note;
+static HWND                             g_status, g_progress, g_open, g_load, g_label_prompt, g_label_size, g_note;
 static HFONT                            g_font;
 static HANDLE                           g_job; // ends child processes together with the app
 static bool                             g_busy;
@@ -357,31 +359,63 @@ struct run_log {
     std::string error, device;
 };
 
-static void generate(const job & j, outcome & result) {
-    run_log              log;
+// Only one background job runs at a time. It owns these while g_busy is set, the window does otherwise
+using context_ptr = std::unique_ptr<flux2_context, void (*)(flux2_context *)>;
+static context_ptr g_ctx(nullptr, flux2_free); // set while the model is kept in memory
+static run_log     g_log;
+
+static void on_log(const char * text, void *) {
+    const std::string  s      = text;
+    static const char  prefix[] = "flux2: error: ";
+    int                step = 0, steps = 0;
+    if (s.rfind(prefix, 0) == 0) {
+        g_log.error = s.substr(strlen(prefix));
+    } else if (s.rfind("using ", 0) == 0) {
+        g_log.device = s.substr(6, s.find('\n') - 6);
+    } else if (sscanf(text, " step %d/%d", &step, &steps) == 2) {
+        post_status(step < steps ? L"Creating the image: step " + std::to_wstring(step + 1) + L" of " +
+                                       std::to_wstring(steps)
+                                 : std::wstring(L"Finishing the image..."));
+    } else if (s.rfind("encode prompt:", 0) == 0) {
+        post_status(L"Creating the image: step 1 of 4");
+    }
+}
+
+static context_ptr open_model(const std::string & path, bool gpu) {
     flux2_context_params cp = flux2_context_default_params();
-    cp.use_gpu              = j.gpu;
+    cp.use_gpu              = gpu;
     cp.verbose              = true;
-    cp.log_user_data        = &log;
-    cp.log_callback         = [](const char * text, void * user) {
-        const std::string  s      = text;
-        run_log &          log    = *(run_log *) user;
-        const char *       prefix = "flux2: error: ";
-        int                step = 0, steps = 0;
-        if (s.rfind(prefix, 0) == 0) {
-            log.error = s.substr(strlen(prefix));
-        } else if (s.rfind("using ", 0) == 0) {
-            log.device = s.substr(6, s.find('\n') - 6);
-            post_status(L"Reading the prompt...\nRunning on " + to_wide(log.device));
-        } else if (sscanf(text, " step %d/%d", &step, &steps) == 2) {
-            post_status(step < steps ? L"Creating the image: step " + std::to_wstring(step + 1) + L" of " +
-                                           std::to_wstring(steps)
-                                     : std::wstring(L"Finishing the image..."));
-        } else if (s.rfind("  loaded dit.", 0) == 0) {
-            post_status(L"Creating the image: step 1 of 4");
-        }
-    };
-    post_status(L"Reading the prompt...");
+    cp.log_callback         = on_log;
+    g_log                   = {};
+    context_ptr ctx(flux2_init(path.c_str(), cp), flux2_free);
+    if (!ctx) {
+        throw std::runtime_error(g_log.error);
+    }
+    return ctx;
+}
+
+static void load_model(const std::string & path, bool gpu, outcome & result) {
+    post_status(L"Loading the model...");
+    context_ptr ctx = open_model(path, gpu);
+    if (!flux2_load(ctx.get())) {
+        throw std::runtime_error(g_log.error + "There may not be enough memory to keep the model loaded. "
+                                               "Creating images without loading it first needs less.");
+    }
+    g_ctx         = std::move(ctx);
+    result.loaded = true;
+    result.device = to_wide(g_log.device);
+}
+
+static void generate(const job & j, outcome & result) {
+    // use the model that is in memory, or open it just for this image
+    context_ptr     temporary(nullptr, flux2_free);
+    flux2_context * ctx = g_ctx.get();
+    if (!ctx) {
+        temporary = open_model(j.model, j.gpu);
+        ctx       = temporary.get();
+    }
+    g_log.error.clear();
+    post_status(L"Reading the prompt...\nRunning on " + to_wide(g_log.device));
 
     flux2_params p = flux2_default_params();
     p.prompt       = j.prompt.c_str();
@@ -405,10 +439,9 @@ static void generate(const job & j, outcome & result) {
         p.height       = 0;
     }
 
-    std::unique_ptr<flux2_context, void (*)(flux2_context *)> ctx(flux2_init(j.model.c_str(), cp), flux2_free);
-    flux2_image                                               img = {};
-    if (!ctx || !flux2_generate(ctx.get(), &p, &img)) {
-        throw std::runtime_error(log.error.empty() ? "unknown error" : log.error);
+    flux2_image img = {};
+    if (!flux2_generate(ctx, &p, &img)) {
+        throw std::runtime_error(g_log.error.empty() ? "unknown error" : g_log.error);
     }
     std::unique_ptr<flux2_image, void (*)(flux2_image *)> guard(&img, flux2_image_free);
 
@@ -420,7 +453,7 @@ static void generate(const job & j, outcome & result) {
     fs::create_directories(dir);
     save_png(img, dir / name);
     result.image  = dir / name;
-    result.device = to_wide(log.device);
+    result.device = to_wide(g_log.device);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -428,9 +461,19 @@ static void generate(const job & j, outcome & result) {
 
 static void update_controls() {
     const bool has_model = !g_model_path.empty();
-    for (HWND h : { g_prompt, g_photo, g_size, g_model, g_gpu }) {
+    const bool loaded    = !g_busy && g_ctx;
+    for (HWND h : { g_prompt, g_photo, g_size, g_load }) {
         EnableWindow(h, !g_busy);
     }
+    // these apply when the model is loaded
+    EnableWindow(g_model, !g_busy && !loaded);
+    EnableWindow(g_gpu, !g_busy && !loaded);
+    if (!g_busy) {
+        wchar_t text[96];
+        swprintf(text, 96, L"Load model (keeps %.1f GB in memory)", size_of(g_model_path) / 1e9);
+        SetWindowTextW(g_load, loaded ? L"Unload model (frees the memory)" : text);
+    }
+    ShowWindow(g_load, has_model ? SW_SHOW : SW_HIDE);
     EnableWindow(g_no_photo, !g_busy && g_photo_image);
     EnableWindow(g_generate, !g_busy && has_model);
     EnableWindow(g_open, g_result_image != nullptr);
@@ -500,6 +543,8 @@ static void on_done(std::unique_ptr<outcome> r) {
     } else if (!r->model.empty()) {
         g_model_path = r->model;
         SetWindowTextW(g_status, L"The model is ready.");
+    } else if (r->loaded) {
+        SetWindowTextW(g_status, (L"The model is loaded and stays in memory.\nRunning on " + r->device).c_str());
     } else {
         g_result_image = load_bitmap(r->image);
         SetWindowTextW(g_status, (L"Saved as output\\" + r->image.filename().wstring() + L"\nMade on " + r->device).c_str());
@@ -534,6 +579,7 @@ static void create_controls() {
     g_download = add(L"BUTTON", L"Download model (16 GB)", WS_TABSTOP, ID_DOWNLOAD);
     g_note     = add(L"STATIC", L"Needed once, with 24 GB of free disk space. 8 GB are kept.", 0, 0);
     g_model    = add(L"BUTTON", L"Choose model file...", WS_TABSTOP, ID_MODEL);
+    g_load     = add(L"BUTTON", L"", WS_TABSTOP, ID_LOAD);
     g_open     = add(L"BUTTON", L"Open output folder", WS_TABSTOP, ID_OPEN);
     g_status   = add(L"STATIC", L"", SS_NOPREFIX, ID_STATUS);
     g_progress = add(PROGRESS_CLASSW, L"", PBS_MARQUEE, ID_PROGRESS);
@@ -564,7 +610,7 @@ static void layout() {
     place(g_no_photo, m + half + m, half, row);
     y += row + m;
     // the photo takes the space that is left
-    const int below = (row + m) * (g_gpu ? 4 : 3) + dpi(18) + dpi(64) + m * 2;
+    const int below = (row + m) * (g_gpu ? 5 : 4) + dpi(18) + dpi(64) + m * 2;
     const int photo = std::max(dpi(60), (int) c.bottom - y - below);
     g_photo_rect    = { m, y, m + w, y + photo };
     y += photo + m;
@@ -577,6 +623,8 @@ static void layout() {
     }
     place(g_generate, m, w, row);
     place(g_download, m, w, row);
+    y += row + m;
+    place(g_load, m, w, row);
     y += row + m;
     place(g_model, m, half, row);
     place(g_open, m + half + m, half, row);
@@ -622,7 +670,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             layout();
             return 0;
         case WM_GETMINMAXINFO:
-            ((MINMAXINFO *) lp)->ptMinTrackSize = { dpi(700), dpi(560) };
+            ((MINMAXINFO *) lp)->ptMinTrackSize = { dpi(700), dpi(660) };
             return 0;
         case WM_CTLCOLORSTATIC:
             SetBkMode((HDC) wp, TRANSPARENT);
@@ -665,6 +713,20 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case ID_GENERATE:
                     if (!g_model_path.empty()) {
                         on_generate();
+                    }
+                    break;
+                case ID_LOAD:
+                    if (g_ctx) {
+                        g_ctx.reset();
+                        SetWindowTextW(g_status, L"The model is unloaded.");
+                        update_controls();
+                    } else if (!g_model_path.empty()) {
+                        g_busy = true;
+                        update_controls();
+                        start_work([path = to_utf8(g_model_path.wstring()),
+                                    gpu  = SendMessageW(g_gpu, BM_GETCHECK, 0, 0) == BST_CHECKED](outcome & r) {
+                            load_model(path, gpu, r);
+                        });
                     }
                     break;
                 case ID_MODEL: {
@@ -737,7 +799,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     wc.lpszClassName = L"flux2-app";
     RegisterClassExW(&wc);
     CreateWindowExW(0, wc.lpszClassName, TITLE, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT,
-                    CW_USEDEFAULT, dpi(980), dpi(680), nullptr, nullptr, instance, nullptr);
+                    CW_USEDEFAULT, dpi(980), dpi(740), nullptr, nullptr, instance, nullptr);
     ShowWindow(g_window, show);
 
     // a photo can also be dropped on the program file
@@ -755,6 +817,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             DispatchMessageW(&msg);
         }
     }
+    g_ctx.reset();
     g_photo_image.reset();
     g_result_image.reset();
     Gdiplus::GdiplusShutdown(gdiplus);

@@ -967,6 +967,28 @@ flux2_context * flux2_init(const char * model_path, flux2_context_params params)
 
 void flux2_free(flux2_context * ctx) { delete ctx; }
 
+bool flux2_load(flux2_context * ctx) {
+    try {
+        ctx->load(ctx->te);
+        ctx->load(ctx->dit);
+        ctx->load(ctx->vae);
+        ctx->params.keep_loaded = true;
+        return true;
+    } catch (const std::exception & e) {
+        emit_log(ctx->params, std::string("flux2: error: ") + e.what() + "\n");
+        flux2_unload(ctx);
+        return false;
+    }
+}
+
+void flux2_unload(flux2_context * ctx) {
+    ggml_backend_sched_reset(ctx->sched.get());
+    ctx->te.unload();
+    ctx->dit.unload();
+    ctx->vae.unload();
+    ctx->params.keep_loaded = false;
+}
+
 bool flux2_generate(flux2_context * ctx, const flux2_params * params, flux2_image * out) {
     *out = {};
     try {

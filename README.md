@@ -25,6 +25,10 @@ A small program with a window: type a prompt, optionally add a photo to edit, pr
 The window title says which version it is, and the text at the bottom says what is really used, for example
 "Running on GPU: NVIDIA GeForce RTX 4070". The graphics card version falls back to the CPU if it finds no graphics card.
 
+The app normally loads the model for each image and frees the memory afterwards. *Load model* keeps it in memory
+instead, which saves the loading time for every further image but needs about 8 GB of memory (graphics memory in the
+graphics card version). *Unload model* frees it.
+
 Put it in a folder of its own. On first use it downloads the model (16 GB, 24 GB of free disk space needed, 8 GB kept).
 Results are saved to the `output` folder next to it. Windows may warn about an unknown publisher because the file is
 not signed: *More info*, *Run anyway*.

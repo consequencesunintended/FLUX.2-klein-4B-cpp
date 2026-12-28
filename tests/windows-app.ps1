@@ -18,7 +18,7 @@ public static class Win {
     public static string Text(IntPtr h) { var s = new StringBuilder(1000); SendMessageW(h, 0x0D, (IntPtr) 1000, s); return s.ToString(); }
 }
 '@
-$PROMPT = 101; $GENERATE = 106; $DOWNLOAD = 108; $STATUS = 109
+$PROMPT = 101; $GENERATE = 106; $DOWNLOAD = 108; $STATUS = 109; $LOAD = 112
 
 $App = (Resolve-Path $App).Path
 New-Item -ItemType Directory -Force $Shots | Out-Null
@@ -91,9 +91,15 @@ Start-Sleep 2
 $photo = "$Shots\5-Füchse 狐.png"
 Copy-Item (Get-ChildItem "$(Split-Path $App)\output\*.png" | Select-Object -Last 1).FullName $photo
 Start-App $photo
+Click $LOAD
+Wait-Status 'The model is loaded' 5
 Set-Prompt 'Make the fox wear a blue knitted scarf'
 Click $GENERATE
 Start-Sleep 5
 Wait-Status 'Saved as' 40
 Save-Shot '6-edited'
+$proc.Refresh(); Write-Host "loaded:   $([int] ($proc.WorkingSet64 / 1MB)) MB"
+Click $LOAD
+Wait-Status 'The model is unloaded' 1
+$proc.Refresh(); Write-Host "unloaded: $([int] ($proc.WorkingSet64 / 1MB)) MB"
 Stop-Process $proc
