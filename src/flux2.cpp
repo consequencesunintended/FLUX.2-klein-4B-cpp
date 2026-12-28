@@ -43,6 +43,15 @@ static std::string format(const char * fmt, ...) {
     return buf;
 }
 
+static void emit_log(const flux2_context_params & params, const std::string & text) {
+    if (params.log_callback) {
+        params.log_callback(text.c_str(), params.log_user_data);
+    } else {
+        fputs(text.c_str(), stderr);
+        fflush(stderr);
+    }
+}
+
 [[noreturn]] static void fail(const std::string & msg) { throw std::runtime_error(msg); }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -94,11 +103,12 @@ struct flux2_context {
 
     void log(const char * fmt, ...) const {
         if (params.verbose) {
+            char    buf[512];
             va_list ap;
             va_start(ap, fmt);
-            vfprintf(stderr, fmt, ap);
+            vsnprintf(buf, sizeof(buf), fmt, ap);
             va_end(ap);
-            fflush(stderr);
+            emit_log(params, buf);
         }
     }
 
@@ -945,7 +955,7 @@ flux2_context * flux2_init(const char * model_path, flux2_context_params params)
         c->log("using %s, %d threads\n", ggml_backend_dev_description(ggml_backend_get_device(list[0])), n_threads);
         return c.release();
     } catch (const std::exception & e) {
-        fprintf(stderr, "flux2: error: %s\n", e.what());
+        emit_log(params, std::string("flux2: error: ") + e.what() + "\n");
         return nullptr;
     }
 }
@@ -965,7 +975,7 @@ bool flux2_generate(flux2_context * ctx, const flux2_params * params, flux2_imag
         out->height = img.h;
         return true;
     } catch (const std::exception & e) {
-        fprintf(stderr, "flux2: error: %s\n", e.what());
+        emit_log(ctx->params, std::string("flux2: error: ") + e.what() + "\n");
         ggml_backend_sched_reset(ctx->sched.get());
         if (!ctx->params.keep_loaded) {
             ctx->te.unload();

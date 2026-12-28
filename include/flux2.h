@@ -42,7 +42,11 @@ typedef struct flux2_context_params {
     bool flash_attn;  // memory-efficient attention. Turn off if a GPU driver has problems with it
     bool keep_loaded; // keep all networks in memory between calls instead of loading each one only
                       // while it is needed. Faster for repeated calls, needs much more memory
-    bool verbose;     // print progress and timings to stderr
+    bool verbose;     // report progress and timings
+
+    // Receives progress (if verbose) and error messages. NULL: print them to stderr
+    void (*log_callback)(const char * text, void * user_data);
+    void * log_user_data;
 } flux2_context_params;
 
 typedef struct flux2_params {
@@ -64,7 +68,7 @@ typedef struct flux2_params {
 FLUX2_API struct flux2_context_params flux2_context_default_params(void);
 FLUX2_API struct flux2_params         flux2_default_params(void);
 
-// Returns NULL on failure. The reason is printed to stderr.
+// Returns NULL on failure. The reason is logged.
 FLUX2_API struct flux2_context * flux2_init(const char * model_path, struct flux2_context_params params);
 FLUX2_API void                   flux2_free(struct flux2_context * ctx);
 

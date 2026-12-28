@@ -14,6 +14,19 @@ llama.cpp and whisper.cpp. Built on [ggml](https://github.com/ggml-org/ggml), no
 *q4_K, 1024x1024, 4 steps: "A cozy bookshop window at night in the rain, neon sign that says "FLUX.2 CPP",
 reflections on wet pavement, photo"*
 
+## Windows app
+
+A single `flux2-app.exe` with a window: type a prompt, optionally add a photo to edit, press the button. Get it from the
+latest successful run of the [Windows app action](../../actions/workflows/windows.yml), under *Artifacts* (GitHub asks
+you to sign in):
+
+- `flux2-app-windows-cpu` runs on any 64-bit PC with AVX2 (most since 2013)
+- `flux2-app-windows-vulkan` uses the graphics card. Experimental, not tried on real hardware yet
+
+Put it in a folder of its own. On first use it downloads the model (16 GB, 24 GB of free disk space needed, 8 GB kept).
+Results are saved to the `output` folder next to it. Windows may warn about an unknown publisher because the file is
+not signed: *More info*, *Run anyway*.
+
 ## Build
 
 ```bash

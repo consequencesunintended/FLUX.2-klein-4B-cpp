@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.14)
+cmake_minimum_required(VERSION 3.15)
 project(flux2.cpp C CXX)
 
 if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -31,9 +31,35 @@ add_executable(flux2-cli examples/cli/main.cpp)
 target_include_directories(flux2-cli PRIVATE third_party)
 target_link_libraries(flux2-cli PRIVATE flux2)
 
+add_library(flux2-converter STATIC src/convert.cpp)
+target_include_directories(flux2-converter PUBLIC src PRIVATE third_party)
+target_link_libraries(flux2-converter PUBLIC ggml Threads::Threads)
+
 add_executable(flux2-convert tools/convert.cpp)
-target_include_directories(flux2-convert PRIVATE third_party)
-target_link_libraries(flux2-convert PRIVATE ggml Threads::Threads)
+target_link_libraries(flux2-convert PRIVATE flux2-converter)
+
+if (WIN32)
+    # the manifest makes all file names and arguments UTF-8
+    if (MSVC)
+        add_compile_options(/utf-8)
+        target_sources(flux2-cli PRIVATE examples/windows/utf8.manifest)
+        target_sources(flux2-convert PRIVATE examples/windows/utf8.manifest)
+    endif()
+
+    add_executable(flux2-app WIN32 examples/windows/app.cpp examples/windows/app.rc)
+    target_include_directories(flux2-app PRIVATE src)
+    target_compile_definitions(flux2-app PRIVATE UNICODE _UNICODE NOMINMAX _WIN32_WINNT=0x0A00)
+    target_link_libraries(flux2-app PRIVATE flux2 flux2-converter gdiplus comctl32 comdlg32 shell32 ole32)
+    if (GGML_VULKAN OR GGML_CUDA)
+        target_compile_definitions(flux2-app PRIVATE FLUX2_APP_GPU)
+    endif()
+    if (MSVC)
+        # app.rc has the manifest already
+        target_link_options(flux2-app PRIVATE /MANIFEST:NO)
+    elseif (MINGW)
+        target_link_options(flux2-app PRIVATE -municode)
+    endif()
+endif()
 
 enable_testing()
 add_executable(test-units tests/test-units.cpp)
