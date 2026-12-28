@@ -22,6 +22,9 @@ A small program with a window: type a prompt, optionally add a photo to edit, pr
 - `flux2-app.exe` runs on any 64-bit PC with AVX2 (most since 2013)
 - `flux2-app-vulkan.exe` uses the graphics card. Experimental, not tried on real hardware yet
 
+The window title says which version it is, and the text at the bottom says what is really used, for example
+"Running on GPU: NVIDIA GeForce RTX 4070". The graphics card version falls back to the CPU if it finds no graphics card.
+
 Put it in a folder of its own. On first use it downloads the model (16 GB, 24 GB of free disk space needed, 8 GB kept).
 Results are saved to the `output` folder next to it. Windows may warn about an unknown publisher because the file is
 not signed: *More info*, *Run anyway*.

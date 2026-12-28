@@ -952,7 +952,12 @@ flux2_context * flux2_init(const char * model_path, flux2_context_params params)
             list.push_back(b.get());
         }
         c->sched.reset(ggml_backend_sched_new(list.data(), nullptr, (int) list.size(), MAX_NODES, false, true));
-        c->log("using %s, %d threads\n", ggml_backend_dev_description(ggml_backend_get_device(list[0])), n_threads);
+        const char * device = ggml_backend_dev_description(ggml_backend_get_device(list[0]));
+        if (list.size() > 1) {
+            c->log("using GPU: %s\n", device);
+        } else {
+            c->log("using CPU: %s, %d threads\n", device, n_threads);
+        }
         return c.release();
     } catch (const std::exception & e) {
         emit_log(params, std::string("flux2: error: ") + e.what() + "\n");

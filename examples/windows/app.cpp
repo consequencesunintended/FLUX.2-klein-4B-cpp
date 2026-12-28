@@ -58,6 +58,7 @@ enum {
 
 struct outcome {
     std::wstring error;
+    std::wstring device; // what the image was computed on, e.g. "GPU: NVIDIA GeForce RTX 4070"
     fs::path     image; // set after generating
     fs::path     model; // set after downloading
 };
@@ -71,6 +72,12 @@ static bool                             g_busy;
 static fs::path                         g_model_path;
 static std::unique_ptr<Gdiplus::Bitmap> g_photo_image, g_result_image;
 static RECT                             g_photo_rect, g_result_rect;
+
+#ifdef FLUX2_APP_GPU
+static const wchar_t * TITLE = L"FLUX.2 klein - graphics card version (Vulkan)";
+#else
+static const wchar_t * TITLE = L"FLUX.2 klein - processor version (CPU)";
+#endif
 
 static const int SIZES[] = { 512, 768, 1024 };
 
@@ -346,18 +353,26 @@ struct job {
     bool        gpu;
 };
 
-static fs::path generate(const job & j) {
-    std::string          error;
+struct run_log {
+    std::string error, device;
+};
+
+static void generate(const job & j, outcome & result) {
+    run_log              log;
     flux2_context_params cp = flux2_context_default_params();
     cp.use_gpu              = j.gpu;
     cp.verbose              = true;
-    cp.log_user_data        = &error;
+    cp.log_user_data        = &log;
     cp.log_callback         = [](const char * text, void * user) {
         const std::string  s      = text;
+        run_log &          log    = *(run_log *) user;
         const char *       prefix = "flux2: error: ";
         int                step = 0, steps = 0;
         if (s.rfind(prefix, 0) == 0) {
-            *(std::string *) user = s.substr(strlen(prefix));
+            log.error = s.substr(strlen(prefix));
+        } else if (s.rfind("using ", 0) == 0) {
+            log.device = s.substr(6, s.find('\n') - 6);
+            post_status(L"Reading the prompt...\nRunning on " + to_wide(log.device));
         } else if (sscanf(text, " step %d/%d", &step, &steps) == 2) {
             post_status(step < steps ? L"Creating the image: step " + std::to_wstring(step + 1) + L" of " +
                                            std::to_wstring(steps)
@@ -393,7 +408,7 @@ static fs::path generate(const job & j) {
     std::unique_ptr<flux2_context, void (*)(flux2_context *)> ctx(flux2_init(j.model.c_str(), cp), flux2_free);
     flux2_image                                               img = {};
     if (!ctx || !flux2_generate(ctx.get(), &p, &img)) {
-        throw std::runtime_error(error.empty() ? "unknown error" : error);
+        throw std::runtime_error(log.error.empty() ? "unknown error" : log.error);
     }
     std::unique_ptr<flux2_image, void (*)(flux2_image *)> guard(&img, flux2_image_free);
 
@@ -404,7 +419,8 @@ static fs::path generate(const job & j) {
     const fs::path dir = app_dir() / "output";
     fs::create_directories(dir);
     save_png(img, dir / name);
-    return dir / name;
+    result.image  = dir / name;
+    result.device = to_wide(log.device);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -474,7 +490,7 @@ static void on_generate() {
     }
     g_busy = true;
     update_controls();
-    start_work([j = std::move(j)](outcome & r) { r.image = generate(j); });
+    start_work([j = std::move(j)](outcome & r) { generate(j, r); });
 }
 
 static void on_done(std::unique_ptr<outcome> r) {
@@ -486,7 +502,7 @@ static void on_done(std::unique_ptr<outcome> r) {
         SetWindowTextW(g_status, L"The model is ready.");
     } else {
         g_result_image = load_bitmap(r->image);
-        SetWindowTextW(g_status, (L"Saved as output\\" + r->image.filename().wstring()).c_str());
+        SetWindowTextW(g_status, (L"Saved as output\\" + r->image.filename().wstring() + L"\nMade on " + r->device).c_str());
     }
     update_controls();
 }
@@ -720,7 +736,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     wc.hbrBackground = (HBRUSH) (COLOR_WINDOW + 1);
     wc.lpszClassName = L"flux2-app";
     RegisterClassExW(&wc);
-    CreateWindowExW(0, wc.lpszClassName, L"FLUX.2 klein", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT,
+    CreateWindowExW(0, wc.lpszClassName, TITLE, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT,
                     CW_USEDEFAULT, dpi(980), dpi(680), nullptr, nullptr, instance, nullptr);
     ShowWindow(g_window, show);
 
