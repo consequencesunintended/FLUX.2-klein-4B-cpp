@@ -16,12 +16,11 @@ reflections on wet pavement, photo"*
 
 ## Windows app
 
-A single `flux2-app.exe` with a window: type a prompt, optionally add a photo to edit, press the button. Get it from the
-latest successful run of the [Windows app action](../../actions/workflows/windows.yml), under *Artifacts* (GitHub asks
-you to sign in):
+A small program with a window: type a prompt, optionally add a photo to edit, press the button. Download it from the
+[latest release](../../releases/latest):
 
-- `flux2-app-windows-cpu` runs on any 64-bit PC with AVX2 (most since 2013)
-- `flux2-app-windows-vulkan` uses the graphics card. Experimental, not tried on real hardware yet
+- `flux2-app.exe` runs on any 64-bit PC with AVX2 (most since 2013)
+- `flux2-app-vulkan.exe` uses the graphics card. Experimental, not tried on real hardware yet
 
 Put it in a folder of its own. On first use it downloads the model (16 GB, 24 GB of free disk space needed, 8 GB kept).
 Results are saved to the `output` folder next to it. Windows may warn about an unknown publisher because the file is
