@@ -356,18 +356,19 @@ static std::vector<float> encode_prompt(const flux2_context & c, const std::stri
     const int n_used = (int) std::min(tokens.size(), (size_t) N_TEXT);
     tokens.resize(N_TEXT, c.tok.encode("<|endoftext|>")[0]);
 
-    // The transformer also sees the embeddings of the padding. Padding attends to the prompt but not to itself.
+    // The transformer also sees the embeddings of the padding. Nothing attends to the padding, so it needs no keys and
+    // values.
     std::vector<int32_t> positions(N_TEXT);
-    std::vector<float>   mask_data((size_t) N_TEXT * N_TEXT, -INFINITY);
+    std::vector<float>   mask_data((size_t) N_TEXT * n_used, -INFINITY);
     for (int i = 0; i < N_TEXT; i++) {
         positions[i] = i;
-        std::fill_n(mask_data.begin() + (size_t) i * N_TEXT, std::min(i + 1, n_used), 0.0f);
+        std::fill_n(mask_data.begin() + (size_t) i * n_used, std::min(i + 1, n_used), 0.0f);
     }
 
     graph          g;
     ggml_context * ctx  = g.ctx;
     ggml_tensor *  pos  = g.input(GGML_TYPE_I32, positions.data(), N_TEXT);
-    ggml_tensor *  mask = ggml_cast(ctx, g.input(GGML_TYPE_F32, mask_data.data(), N_TEXT, N_TEXT), GGML_TYPE_F16);
+    ggml_tensor *  mask = ggml_cast(ctx, g.input(GGML_TYPE_F32, mask_data.data(), n_used, N_TEXT), GGML_TYPE_F16);
     ggml_tensor *  x = ggml_get_rows(ctx, w.get("embed_tokens.weight"), g.input(GGML_TYPE_I32, tokens.data(), N_TEXT));
     ggml_tensor *  out = nullptr;
 
@@ -379,7 +380,8 @@ static std::vector<float> encode_prompt(const flux2_context & c, const std::stri
         ggml_prec_set_src(t, GGML_PREC_F16, 1);
         return t;
     };
-    auto rope = [&](ggml_tensor * t) {
+    ggml_tensor * pos_used = ggml_view_1d(ctx, pos, n_used, 0);
+    auto          rope     = [&](ggml_tensor * t, ggml_tensor * pos) {
         return ggml_rope_ext(ctx, t, pos, nullptr, c.te_head_dim, GGML_ROPE_TYPE_NEOX, 0, c.te_rope_theta, 1.0f, 0.0f,
                              1.0f, 0.0f, 0.0f);
     };
@@ -389,13 +391,14 @@ static std::vector<float> encode_prompt(const flux2_context & c, const std::stri
 
         ggml_tensor * h = rms_norm(ctx, w, l + "input_layernorm", x, c.te_norm_eps);
         ggml_tensor * q = lin(l + "self_attn.q_proj", h);
-        ggml_tensor * k = lin(l + "self_attn.k_proj", h);
-        ggml_tensor * v = lin(l + "self_attn.v_proj", h);
+        ggml_tensor * u = ggml_view_2d(ctx, h, h->ne[0], n_used, h->nb[1], 0);
+        ggml_tensor * k = lin(l + "self_attn.k_proj", u);
+        ggml_tensor * v = lin(l + "self_attn.v_proj", u);
         q = ggml_reshape_3d(ctx, q, c.te_head_dim, c.te_heads, N_TEXT);
-        k = ggml_reshape_3d(ctx, k, c.te_head_dim, c.te_kv_heads, N_TEXT);
-        v = ggml_reshape_3d(ctx, v, c.te_head_dim, c.te_kv_heads, N_TEXT);
-        q = rope(rms_norm(ctx, w, l + "self_attn.q_norm", q, c.te_norm_eps));
-        k = rope(rms_norm(ctx, w, l + "self_attn.k_norm", k, c.te_norm_eps));
+        k = ggml_reshape_3d(ctx, k, c.te_head_dim, c.te_kv_heads, n_used);
+        v = ggml_reshape_3d(ctx, v, c.te_head_dim, c.te_kv_heads, n_used);
+        q = rope(rms_norm(ctx, w, l + "self_attn.q_norm", q, c.te_norm_eps), pos);
+        k = rope(rms_norm(ctx, w, l + "self_attn.k_norm", k, c.te_norm_eps), pos_used);
         x = ggml_add(ctx, x, lin(l + "self_attn.o_proj", attention(ctx, q, k, v, mask, c.params.flash_attn)));
 
         h = rms_norm(ctx, w, l + "post_attention_layernorm", x, c.te_norm_eps);
