@@ -160,9 +160,14 @@ struct file_download {
         if (size_of(part) > size) {
             fs::remove(part);
         }
-        const uint64_t        n = n_blocks(), start = size_of(part) / block_size;
+        const uint64_t        n = n_blocks(), start = size_of(part) == size ? n : size_of(part) / block_size;
         std::atomic<uint64_t> next { start }, appended { start };
         std::atomic<bool>     stop { false };
+        // set when a thread has finished with a block, its file must not be touched before
+        std::vector<std::atomic<bool>> ready(n);
+        for (auto & x : ready) {
+            x = false;
+        }
         std::mutex            mutex;
         std::exception_ptr    error;
 
@@ -202,6 +207,7 @@ struct file_download {
                             pause(retry_ms * attempt);
                         }
                     }
+                    ready[i] = size_of(file) == block_bytes(i);
                 }
             } catch (...) {
                 give_up();
@@ -215,13 +221,11 @@ struct file_download {
             auto last_tick = std::chrono::steady_clock::now();
             while (!stop && appended < n) {
                 const uint64_t i = appended;
-                if (size_of(part) >= i * block_size + block_bytes(i)) {
-                    appended++; // it was complete already
-                } else if (size_of(block_path(i)) == block_bytes(i)) {
+                if (ready[i]) {
                     append(i);
                     appended++;
                 } else {
-                    pause(50);
+                    pause(20);
                 }
                 if (std::chrono::steady_clock::now() - last_tick > std::chrono::seconds(1)) {
                     last_tick = std::chrono::steady_clock::now();

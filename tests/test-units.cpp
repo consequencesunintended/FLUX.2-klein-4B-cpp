@@ -40,6 +40,8 @@ static bool download_works() {
             throw std::runtime_error("connection lost");
         }
         f.write(data.data() + first, (std::streamsize) (last - first + 1) - (call % 11 == 5)); // sometimes too short
+        f.close();
+        std::this_thread::sleep_for(std::chrono::milliseconds(call % 5 == 0 ? 30 : 0)); // the file must not be used yet
     };
     int      interruptions = 0;
     uint64_t have          = 0;
