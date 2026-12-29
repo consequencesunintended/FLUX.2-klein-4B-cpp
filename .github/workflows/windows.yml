@@ -27,7 +27,7 @@ jobs:
       matrix:
         include:
           - name: cpu
-            options: ''
+            options: -T ClangCL # its matrix multiplication is 6 to 13% faster than with MSVC
           - name: vulkan
             options: -DGGML_VULKAN=ON
     name: build (${{ matrix.name }})
