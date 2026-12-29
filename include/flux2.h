@@ -77,6 +77,10 @@ FLUX2_API void                   flux2_free(struct flux2_context * ctx);
 FLUX2_API bool flux2_load(struct flux2_context * ctx);
 FLUX2_API void flux2_unload(struct flux2_context * ctx);
 
+// True after the operating system reset the GPU during a computation. The context can only be freed then, and
+// the GPU cannot be used again before the program is restarted.
+FLUX2_API bool flux2_gpu_lost(const struct flux2_context * ctx);
+
 // Generate or edit an image. On success, release `out` with flux2_image_free().
 // A context must not be used from several threads at the same time.
 FLUX2_API bool flux2_generate(struct flux2_context * ctx, const struct flux2_params * params, flux2_image * out);

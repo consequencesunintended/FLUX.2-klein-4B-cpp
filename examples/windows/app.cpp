@@ -363,6 +363,7 @@ struct run_log {
 using context_ptr = std::unique_ptr<flux2_context, void (*)(flux2_context *)>;
 static context_ptr g_ctx(nullptr, flux2_free); // set while the model is kept in memory
 static run_log     g_log;
+static bool        g_gpu_lost; // the graphics card was reset, only a restart brings it back
 
 static void on_log(const char * text, void *) {
     const std::string  s      = text;
@@ -381,7 +382,14 @@ static void on_log(const char * text, void *) {
     }
 }
 
+static const char * GPU_LOST =
+    "Windows reset the graphics card because it did not respond in time. Please close and reopen the app, then try a "
+    "smaller size, unload the model, or untick \"Use graphics card\"";
+
 static context_ptr open_model(const std::string & path, bool gpu) {
+    if (gpu && g_gpu_lost) {
+        throw std::runtime_error(GPU_LOST);
+    }
     flux2_context_params cp = flux2_context_default_params();
     cp.use_gpu              = gpu;
     cp.verbose              = true;
@@ -398,6 +406,10 @@ static void load_model(const std::string & path, bool gpu, outcome & result) {
     post_status(L"Loading the model...");
     context_ptr ctx = open_model(path, gpu);
     if (!flux2_load(ctx.get())) {
+        if (flux2_gpu_lost(ctx.get())) {
+            g_gpu_lost = true;
+            throw std::runtime_error(GPU_LOST);
+        }
         throw std::runtime_error(g_log.error + "There may not be enough memory to keep the model loaded. "
                                                "Creating images without loading it first needs less.");
     }
@@ -441,6 +453,11 @@ static void generate(const job & j, outcome & result) {
 
     flux2_image img = {};
     if (!flux2_generate(ctx, &p, &img)) {
+        if (flux2_gpu_lost(ctx)) {
+            g_gpu_lost = true;
+            g_ctx.reset();
+            throw std::runtime_error(GPU_LOST);
+        }
         throw std::runtime_error(g_log.error.empty() ? "unknown error" : g_log.error);
     }
     std::unique_ptr<flux2_image, void (*)(flux2_image *)> guard(&img, flux2_image_free);
@@ -816,6 +833,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+    if (g_gpu_lost) {
+        TerminateProcess(GetCurrentProcess(), 0); // the driver cannot be shut down in an orderly way any more
     }
     g_ctx.reset();
     g_photo_image.reset();

@@ -22,6 +22,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -95,6 +96,23 @@ struct flux2_context {
 
     tokenizer tok;
     weights   te, dit, vae;
+    bool      gpu_lost = false;
+
+    // Releasing resources of a GPU that was reset throws from destructors, which ends the program. Leak them instead
+    void abandon_gpu() {
+        gpu_lost = true;
+        for (weights * w : { &te, &dit, &vae }) {
+            for (auto & b : w->buffers) {
+                (void) b.release();
+            }
+            w->unload();
+        }
+        (void) sched.release();
+        for (auto & b : backends) {
+            (void) b.release();
+        }
+        backends.clear();
+    }
 
     int   te_layers, te_heads, te_kv_heads, te_head_dim;
     float te_rope_theta, te_norm_eps;
@@ -801,7 +819,32 @@ static void dump(const char * name, const std::vector<float> & data) {
     }
 }
 
+static const char * GPU_LOST = "the graphics card stopped responding and was reset by the system";
+
+// Logs the error and leaves the context in a usable state, or marks it as lost
+static void handle_error(flux2_context & c, const std::exception & e) {
+    const auto * se = dynamic_cast<const std::system_error *>(&e);
+    // VK_ERROR_DEVICE_LOST
+    if (se && se->code().value() == -4 && strcmp(se->code().category().name(), "vk::Result") == 0) {
+        c.abandon_gpu();
+        emit_log(c.params, std::string("flux2: error: ") + GPU_LOST + "\n");
+        return;
+    }
+    emit_log(c.params, std::string("flux2: error: ") + e.what() + "\n");
+    if (c.sched) {
+        ggml_backend_sched_reset(c.sched.get());
+        if (!c.params.keep_loaded) {
+            c.te.unload();
+            c.dit.unload();
+            c.vae.unload();
+        }
+    }
+}
+
 static image_u8 generate(flux2_context & c, const flux2_params & p) {
+    if (c.gpu_lost) {
+        fail(GPU_LOST);
+    }
     if (!p.prompt) {
         fail("no prompt");
     }
@@ -922,6 +965,16 @@ flux2_context * flux2_init(const char * model_path, flux2_context_params params)
         c->tok.init(c->strings("tokenizer.tokens"), c->strings("tokenizer.merges"),
                     std::vector<int32_t>(ids, ids + gguf_get_arr_n(c->gguf.get(), added)));
 
+#ifdef _WIN32
+        // Windows resets a GPU that is busy with one submission for more than 2 seconds. By default ggml submits up to
+        // 100 operations at once, which takes too long with the many tokens of a reference image
+        for (const auto & v : { std::make_pair("GGML_VK_MAX_NODES_PER_SUBMIT", "4"),
+                                std::make_pair("GGML_VK_SERIALIZE_SUBMISSIONS", "1") }) {
+            if (params.use_gpu && !getenv(v.first)) {
+                _putenv_s(v.first, v.second);
+            }
+        }
+#endif
         ggml_backend_load_all();
         if (params.use_gpu) {
             ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
@@ -969,19 +1022,27 @@ void flux2_free(flux2_context * ctx) { delete ctx; }
 
 bool flux2_load(flux2_context * ctx) {
     try {
+        if (ctx->gpu_lost) {
+            fail(GPU_LOST);
+        }
         ctx->load(ctx->te);
         ctx->load(ctx->dit);
         ctx->load(ctx->vae);
         ctx->params.keep_loaded = true;
         return true;
     } catch (const std::exception & e) {
-        emit_log(ctx->params, std::string("flux2: error: ") + e.what() + "\n");
-        flux2_unload(ctx);
+        ctx->params.keep_loaded = false;
+        handle_error(*ctx, e);
         return false;
     }
 }
 
+bool flux2_gpu_lost(const flux2_context * ctx) { return ctx->gpu_lost; }
+
 void flux2_unload(flux2_context * ctx) {
+    if (ctx->gpu_lost) {
+        return;
+    }
     ggml_backend_sched_reset(ctx->sched.get());
     ctx->te.unload();
     ctx->dit.unload();
@@ -1002,13 +1063,7 @@ bool flux2_generate(flux2_context * ctx, const flux2_params * params, flux2_imag
         out->height = img.h;
         return true;
     } catch (const std::exception & e) {
-        emit_log(ctx->params, std::string("flux2: error: ") + e.what() + "\n");
-        ggml_backend_sched_reset(ctx->sched.get());
-        if (!ctx->params.keep_loaded) {
-            ctx->te.unload();
-            ctx->dit.unload();
-            ctx->vae.unload();
-        }
+        handle_error(*ctx, e);
         return false;
     }
 }
