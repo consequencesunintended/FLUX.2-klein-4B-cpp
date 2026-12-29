@@ -104,7 +104,7 @@ jobs:
   release:
     # after the full test, if that was requested
     if: >-
-      !cancelled() && needs.build.result == 'success' && needs.full-test.result != 'failure' &&
+      !cancelled() && needs.build.result == 'success' && (needs.full-test.result == 'success' || !inputs.full_test) &&
       (github.event_name == 'release' || inputs.release_tag)
     needs: [build, full-test]
     runs-on: ubuntu-latest
