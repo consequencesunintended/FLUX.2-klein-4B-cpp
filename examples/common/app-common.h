@@ -4,11 +4,17 @@
 #include "convert.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <exception>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -102,9 +108,154 @@ inline uint64_t size_of(const fs::path & p) {
     return ec ? 0 : (uint64_t) n;
 }
 
-// fetch(url, file, tick) downloads to a file, continues it if it exists, and calls tick about every second
-using fetch_fn  = std::function<void(const std::string &, const fs::path &, const std::function<void()> &)>;
+// curl arguments besides the output file and the URL. A connection that hangs for a minute is given up
+#define CURL_ARGS "-fsSL", "--connect-timeout", "30", "--speed-limit", "1000", "--speed-time", "60"
+
+// fetch(url, file, range, stop) downloads to a new file, only the bytes "first-last" if range is not empty. It throws if
+// that fails or if stop is set meanwhile. Called from several threads at once
+using fetch_fn  = std::function<void(const std::string &, const fs::path &, const std::string &, const std::atomic<bool> &)>;
 using status_fn = std::function<void(const std::string &)>;
+
+// Downloads one file in blocks over several connections, as servers limit the speed of each.
+//
+// Finished blocks are appended to "<target>.part" in order and deleted, so an interrupted download continues after
+// the last finished block. A "<target>.part" of any size works.
+struct file_download {
+    fs::path target, part;
+    uint64_t size;
+    uint64_t block_size  = 64 << 20;
+    int      connections = 8;
+    int      retry_ms    = 3000; // pause before a failed block is tried again
+
+    file_download(const fs::path & file, uint64_t n_bytes) : target(file), part(file), size(n_bytes) { part += ".part"; }
+
+    uint64_t n_blocks() const { return (size + block_size - 1) / block_size; }
+    uint64_t block_bytes(uint64_t i) const { return std::min(size - i * block_size, block_size); }
+    fs::path block_path(uint64_t i) const {
+        fs::path p = part;
+        p += "." + std::to_string(i);
+        return p;
+    }
+
+    // bytes that are on the disk
+    uint64_t have() const {
+        if (size_of(target) == size) {
+            return size;
+        }
+        uint64_t       n     = size_of(part);
+        const uint64_t first = n / block_size;
+        for (uint64_t i = first; i < n_blocks(); i++) {
+            const uint64_t block = size_of(block_path(i)), used = i == first ? n % block_size : 0;
+            n += block > used ? block - used : 0;
+        }
+        return std::min(n, size);
+    }
+
+    // tick is called from this thread about every second
+    void run(const std::string & url, const fetch_fn & fetch, const std::function<void()> & tick) const {
+        if (size_of(target) == size) {
+            return;
+        }
+        fs::create_directories(target.parent_path());
+        if (size_of(part) > size) {
+            fs::remove(part);
+        }
+        const uint64_t        n = n_blocks(), start = size_of(part) / block_size;
+        std::atomic<uint64_t> next { start }, appended { start };
+        std::atomic<bool>     stop { false };
+        std::mutex            mutex;
+        std::exception_ptr    error;
+
+        auto give_up = [&] {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!error) {
+                error = std::current_exception();
+            }
+            stop = true;
+        };
+        auto pause = [&](int ms) {
+            for (; ms > 0 && !stop; ms -= 50) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        };
+        auto work = [&] {
+            try {
+                for (uint64_t i; !stop && (i = next++) < n;) {
+                    // do not fill the disk with blocks while an earlier one is slow
+                    while (!stop && i >= appended + 4 * (uint64_t) connections) {
+                        pause(50);
+                    }
+                    const fs::path    file  = block_path(i);
+                    const std::string range = n == 1 ? "" : std::to_string(i * block_size) + "-" +
+                                                            std::to_string(i * block_size + block_bytes(i) - 1);
+                    for (int attempt = 1; !stop && size_of(file) != block_bytes(i); attempt++) {
+                        try {
+                            fetch(url, file, range, stop);
+                            if (size_of(file) != block_bytes(i)) {
+                                fs::remove(file);
+                                throw std::runtime_error("the downloaded file has the wrong size, please try again");
+                            }
+                        } catch (...) {
+                            if (stop || attempt == 5) {
+                                throw;
+                            }
+                            pause(retry_ms * attempt);
+                        }
+                    }
+                }
+            } catch (...) {
+                give_up();
+            }
+        };
+        std::vector<std::thread> threads;
+        try {
+            for (uint64_t t = 0; t < std::min<uint64_t>(connections, n - start); t++) {
+                threads.emplace_back(work);
+            }
+            auto last_tick = std::chrono::steady_clock::now();
+            while (!stop && appended < n) {
+                const uint64_t i = appended;
+                if (size_of(part) >= i * block_size + block_bytes(i)) {
+                    appended++; // it was complete already
+                } else if (size_of(block_path(i)) == block_bytes(i)) {
+                    append(i);
+                    appended++;
+                } else {
+                    pause(50);
+                }
+                if (std::chrono::steady_clock::now() - last_tick > std::chrono::seconds(1)) {
+                    last_tick = std::chrono::steady_clock::now();
+                    tick();
+                }
+            }
+        } catch (...) {
+            give_up();
+        }
+        for (auto & t : threads) {
+            t.join();
+        }
+        if (error) {
+            std::rethrow_exception(error);
+        }
+        fs::rename(part, target);
+    }
+
+  private:
+    void append(uint64_t i) const {
+        const uint64_t    used = size_of(part) - i * block_size; // after an interruption, a part of the block may be there
+        std::vector<char> data(block_bytes(i) - used);
+        {
+            std::ifstream in(block_path(i), std::ios::binary);
+            in.seekg((std::streamoff) used);
+            std::ofstream out(part, std::ios::binary | std::ios::app);
+            if (!in.read(data.data(), (std::streamsize) data.size()) ||
+                !out.write(data.data(), (std::streamsize) data.size()).flush()) {
+                throw std::runtime_error("cannot write the downloaded file, is the disk full?");
+            }
+        }
+        fs::remove(block_path(i));
+    }
+};
 
 // Downloads the original weights into `models` and converts them. Returns the path of the model
 inline fs::path download_model(const fs::path & models, const fetch_fn & fetch, const status_fn & status) {
@@ -115,7 +266,7 @@ inline fs::path download_model(const fs::path & models, const fetch_fn & fetch, 
     uint64_t total = 0, done = 0;
     for (const auto & f : MODEL_FILES) {
         total += f.size;
-        done += std::max(size_of(dir / f.name), size_of(dir / (std::string(f.name) + ".part")));
+        done += file_download(dir / f.name, f.size).have();
     }
     const uint64_t needed = total - std::min(done, total) + 8000000000ull;
     if (fs::space(dir).available < needed) {
@@ -123,31 +274,23 @@ inline fs::path download_model(const fs::path & models, const fetch_fn & fetch, 
                                  " GB have to be free for the download, 8 GB of it are needed permanently");
     }
 
+    using clock = std::chrono::steady_clock;
+    std::deque<std::pair<clock::time_point, uint64_t>> history; // for the speed of the last 10 seconds
     done = 0;
     for (const auto & f : MODEL_FILES) {
-        const fs::path target = dir / f.name;
-        fs::path       part   = target;
-        part += ".part";
-        fs::create_directories(target.parent_path());
-        if (size_of(target) != f.size) {
-            if (size_of(part) > f.size) {
-                fs::remove(part);
+        const file_download file(dir / f.name, f.size);
+        file.run(std::string("https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/resolve/main/") + f.name, fetch, [&] {
+            const uint64_t now = done + file.have();
+            history.emplace_back(clock::now(), now);
+            if (history.size() > 11) {
+                history.pop_front();
             }
-            if (size_of(part) < f.size) {
-                fetch(std::string("https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/resolve/main/") + f.name, part,
-                      [&] {
-                          char buf[128];
-                          snprintf(buf, sizeof(buf), "Downloading the model: %.1f of %.1f GB",
-                                   (done + size_of(part)) / 1e9, total / 1e9);
-                          status(buf);
-                      });
-            }
-            if (size_of(part) != f.size) {
-                fs::remove(part);
-                throw std::runtime_error("the downloaded file has the wrong size, please try again");
-            }
-            fs::rename(part, target);
-        }
+            const double seconds = std::chrono::duration<double>(history.back().first - history.front().first).count();
+            const double speed   = seconds > 0 && now > history.front().second ? (now - history.front().second) / seconds : 0;
+            char         buf[128];
+            snprintf(buf, sizeof(buf), "Downloading the model: %.1f of %.1f GB (%.0f MB/s)", now / 1e9, total / 1e9, speed / 1e6);
+            status(buf);
+        });
         done += f.size;
     }
 

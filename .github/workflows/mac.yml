@@ -122,12 +122,34 @@ jobs:
             m/image.bmp
             c/image.bmp
 
+  download-test:
+    if: inputs.full_test
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*mac*'
+          merge-multiple: true
+      - name: Download and convert the model in the app
+        run: |
+          mkdir -p shots
+          hdiutil attach flux2-app-mac.dmg -nobrowse -readonly -mountpoint "$PWD/mnt"
+          FLUX2_APP_TEST=$PWD/shots FLUX2_APP_TEST_DOWNLOAD=1 FLUX2_APP_PHOTO=$PWD/docs/example.jpg \
+            perl -e 'alarm 3000; exec { $ARGV[0] } @ARGV or die "cannot start: $!"' "mnt/FLUX.2 klein.app/Contents/MacOS/FLUX.2 klein"
+          cd "$HOME/Library/Application Support/FLUX.2 klein"
+          ls -l
+          test "$(ls)" = flux2-klein-4b-q8_0.gguf
+          shasum -a 256 flux2-klein-4b-q8_0.gguf
+
   release:
     # after the full test, if that was requested
     if: >-
-      !cancelled() && needs.build.result == 'success' && (needs.full-test.result == 'success' || !inputs.full_test) &&
+      !cancelled() && needs.build.result == 'success' && ((needs.full-test.result == 'success' && needs.download-test.result == 'success') || !inputs.full_test) &&
       (github.event_name == 'release' || inputs.release_tag)
-    needs: [build, full-test]
+    needs: [build, full-test, download-test]
     runs-on: ubuntu-latest
     permissions:
       contents: write

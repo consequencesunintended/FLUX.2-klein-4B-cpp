@@ -169,25 +169,42 @@ static fs::path find_model() {
     return {};
 }
 
-static NSTask * g_download; // ended together with the app
+static NSMutableSet<NSTask *> * g_downloads; // ended together with the app
 
 // curl is part of macOS
-static void fetch(const std::string & url, const fs::path & file, const std::function<void()> & tick) {
-    NSTask * task     = [NSTask new];
-    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/curl"];
-    task.arguments     = @[ @"-fsSL", @"--retry", @"5", @"--retry-delay", @"3", @"-C", @"-", @"-o", ns(file.string()), ns(url) ];
-    NSError * error = nil;
-    if (![task launchAndReturnError:&error]) {
-        throw std::runtime_error("cannot start curl");
+static void fetch(const std::string & url, const fs::path & file, const std::string & range, const std::atomic<bool> & stop) {
+    int code = 1;
+    @autoreleasepool {
+        NSMutableArray<NSString *> * args = [NSMutableArray array];
+        for (const char * a : { CURL_ARGS }) {
+            [args addObject:ns(a)];
+        }
+        if (!range.empty()) {
+            [args addObjectsFromArray:@[ @"-r", ns(range) ]];
+        }
+        [args addObjectsFromArray:@[ @"-o", ns(file.string()), ns(url) ]];
+        NSTask * task      = [NSTask new];
+        task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/curl"];
+        task.arguments     = args;
+        @synchronized(g_downloads) {
+            if (![task launchAndReturnError:nil]) {
+                throw std::runtime_error("cannot start curl");
+            }
+            [g_downloads addObject:task];
+        }
+        while (task.running) {
+            [NSThread sleepForTimeInterval:0.1];
+            if (stop) {
+                [task terminate];
+            }
+        }
+        @synchronized(g_downloads) {
+            [g_downloads removeObject:task];
+        }
+        code = task.terminationStatus;
     }
-    dispatch_sync(dispatch_get_main_queue(), ^{ g_download = task; });
-    while (task.running) {
-        [NSThread sleepForTimeInterval:1];
-        tick();
-    }
-    dispatch_sync(dispatch_get_main_queue(), ^{ g_download = nil; });
-    if (task.terminationStatus != 0) {
-        throw std::runtime_error("the download was interrupted (curl error " + std::to_string(task.terminationStatus) +
+    if (code != 0) {
+        throw std::runtime_error("the download was interrupted (curl error " + std::to_string(code) +
                                  "). Press the button again to continue where it stopped");
     }
 }
@@ -203,6 +220,10 @@ static App * g_app;
 
 static void post_status(const std::string & text) {
     NSString * s = ns(text);
+    if (getenv("FLUX2_APP_TEST")) {
+        printf("%s\n", text.c_str());
+        fflush(stdout);
+    }
     dispatch_async(dispatch_get_main_queue(), ^{ [g_app showStatus:s]; });
 }
 
@@ -596,7 +617,11 @@ static NSStackView * row(NSArray<NSView *> * views) {
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
-    [g_download terminate];
+    @synchronized(g_downloads) {
+        for (NSTask * task in g_downloads) {
+            [task terminate];
+        }
+    }
     if (_busy) {
         _exit(0); // the computation cannot be interrupted in an orderly way
     }
@@ -616,6 +641,8 @@ static NSStackView * row(NSArray<NSView *> * views) {
     _test    = [NSMutableArray array];
     if (!_model.empty()) {
         [_test addObjectsFromArray:@[ @"load", @"create", @"edit", @"unload" ]];
+    } else if (getenv("FLUX2_APP_TEST_DOWNLOAD")) {
+        [_test addObject:@"download"];
     }
     if (photo) {
         [self usePhoto:[NSURL fileURLWithPath:ns(photo)]];
@@ -651,7 +678,9 @@ static NSStackView * row(NSArray<NSView *> * views) {
     }
     last = _test.firstObject;
     [_test removeObjectAtIndex:0];
-    if ([last isEqualToString:@"load"]) {
+    if ([last isEqualToString:@"download"]) {
+        [self download:nil];
+    } else if ([last isEqualToString:@"load"]) {
         [self load:nil];
     } else if ([last isEqualToString:@"unload"]) {
         [self load:nil];
@@ -676,6 +705,7 @@ int main() {
         NSApplication * app = NSApplication.sharedApplication;
         app.activationPolicy = NSApplicationActivationPolicyRegular;
         g_app               = [App new];
+        g_downloads         = [NSMutableSet set];
         app.delegate        = g_app;
         [app run];
     }

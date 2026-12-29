@@ -221,7 +221,7 @@ static fs::path find_model() {
 }
 
 // curl.exe is part of Windows 10 and later
-static void run_curl(const std::wstring & args, const std::function<void()> & tick) {
+static void run_curl(const std::wstring & args, const std::atomic<bool> & stop) {
     wchar_t system[MAX_PATH];
     GetSystemDirectoryW(system, MAX_PATH);
     const std::wstring  exe = std::wstring(system) + L"\\curl.exe";
@@ -234,8 +234,11 @@ static void run_curl(const std::wstring & args, const std::function<void()> & ti
     }
     AssignProcessToJobObject(g_job, pi.hProcess);
     ResumeThread(pi.hThread);
-    while (WaitForSingleObject(pi.hProcess, 1000) == WAIT_TIMEOUT) {
-        tick();
+    while (WaitForSingleObject(pi.hProcess, 200) == WAIT_TIMEOUT) {
+        if (stop) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 5000);
+        }
     }
     DWORD code = 1;
     GetExitCodeProcess(pi.hProcess, &code);
@@ -250,8 +253,15 @@ static void run_curl(const std::wstring & args, const std::function<void()> & ti
 static fs::path download() {
     return download_model(
         app_dir() / "models",
-        [](const std::string & url, const fs::path & file, const std::function<void()> & tick) {
-            run_curl(L"-fL --retry 5 --retry-delay 3 -C - -o \"" + file.wstring() + L"\" \"" + to_wide(url) + L"\"", tick);
+        [](const std::string & url, const fs::path & file, const std::string & range, const std::atomic<bool> & stop) {
+            std::wstring args;
+            for (const char * a : { CURL_ARGS }) {
+                args += to_wide(a) + L" ";
+            }
+            if (!range.empty()) {
+                args += L"-r " + to_wide(range) + L" ";
+            }
+            run_curl(args + L"-o \"" + file.wstring() + L"\" \"" + to_wide(url) + L"\"", stop);
         },
         [](const std::string & text) { post_status(to_wide(text)); });
 }
