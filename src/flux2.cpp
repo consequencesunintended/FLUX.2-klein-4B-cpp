@@ -95,7 +95,9 @@ struct weights {
     std::vector<ggml_backend_buffer_ptr> buffers;
     std::map<std::string, ggml_tensor *> tensors;
 
-    // Copy in main memory by offset in the file. If there is one, the network is only on the GPU while it is used
+    // If set, the network is only on the GPU while it is used, even with keep_loaded
+    bool transient = false;
+    // Copy of a transient network in main memory, by offset in the file
     std::map<size_t, std::vector<uint8_t>> ram;
 
     bool loaded() const { return !buffers.empty(); }
@@ -366,6 +368,7 @@ void flux2_context::unload_all() {
     for (weights * w : { &te, &dit, &vae }) {
         w->unload();
         w->ram.clear();
+        w->transient = false;
     }
 }
 
@@ -374,7 +377,7 @@ void flux2_context::unload_all() {
 void flux2_context::load_all() {
     load(dit);
     load(vae);
-    if (te.loaded() || !te.ram.empty()) {
+    if (te.loaded() || te.transient) {
         return;
     }
     const std::vector<ggml_tensor *> metas = find_metas(te);
@@ -387,6 +390,11 @@ void flux2_context::load_all() {
         load(te);
         return;
     }
+    te.transient = true;
+#ifdef __APPLE__
+    // CPU and GPU share their memory, a copy would not save any. The file is read again for each image
+    return;
+#endif
     const int64_t t0 = ggml_time_us();
     file_reader   file(path);
     for (const ggml_tensor * t : metas) {
@@ -1030,7 +1038,7 @@ static image_u8 generate(flux2_context & c, const flux2_params & p) {
     auto   done     = [&](weights & w) {
         gpu_free = std::min(gpu_free, c.gpu_free()); // the memory for the computation is still allocated
         ggml_backend_sched_reset(c.sched.get());
-        if (!c.params.keep_loaded || !w.ram.empty()) {
+        if (!c.params.keep_loaded || w.transient) {
             w.unload();
         }
     };

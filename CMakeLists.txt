@@ -1,4 +1,7 @@
 cmake_minimum_required(VERSION 3.15)
+if (APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET 13.0 CACHE STRING "Oldest macOS version to support")
+endif()
 project(flux2.cpp C CXX)
 
 if (NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -59,6 +62,18 @@ if (WIN32)
     elseif (MINGW)
         target_link_options(flux2-app PRIVATE -municode)
     endif()
+endif()
+
+if (APPLE)
+    enable_language(OBJCXX)
+    set(CMAKE_OBJCXX_STANDARD 17)
+    add_executable(flux2-app MACOSX_BUNDLE examples/mac/app.mm)
+    target_include_directories(flux2-app PRIVATE src)
+    target_compile_options(flux2-app PRIVATE -fobjc-arc)
+    target_link_libraries(flux2-app PRIVATE flux2 flux2-converter "-framework Cocoa" "-framework ImageIO")
+    set_target_properties(flux2-app PROPERTIES
+        OUTPUT_NAME "FLUX.2 klein"
+        MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/examples/mac/Info.plist.in)
 endif()
 
 enable_testing()

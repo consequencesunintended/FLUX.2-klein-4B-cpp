@@ -18,7 +18,7 @@ using std::min;
 }
 #include <gdiplus.h>
 
-#include "convert.h"
+#include "../common/app-common.h"
 #include "flux2.h"
 #include "image.h"
 
@@ -33,8 +33,6 @@ using std::min;
 #include <string>
 #include <thread>
 #include <vector>
-
-namespace fs = std::filesystem;
 
 // control ids, also used by the automated test in .github/workflows/windows.yml
 enum {
@@ -222,30 +220,6 @@ static fs::path find_model() {
     return {};
 }
 
-struct remote_file {
-    const char * name;
-    uint64_t     size;
-};
-
-static const remote_file MODEL_FILES[] = {
-    { "text_encoder/config.json", 1536 },
-    { "text_encoder/model.safetensors.index.json", 32855 },
-    { "tokenizer/vocab.json", 2776833 },
-    { "tokenizer/merges.txt", 1671853 },
-    { "tokenizer/added_tokens.json", 707 },
-    { "transformer/config.json", 541 },
-    { "vae/diffusion_pytorch_model.safetensors", 168120878 },
-    { "text_encoder/model-00002-of-00002.safetensors", 3077766632 },
-    { "text_encoder/model-00001-of-00002.safetensors", 4967215360 },
-    { "transformer/diffusion_pytorch_model.safetensors", 7751109744 },
-};
-
-static uint64_t size_of(const fs::path & p) {
-    std::error_code ec;
-    const auto      n = fs::file_size(p, ec);
-    return ec ? 0 : (uint64_t) n;
-}
-
 // curl.exe is part of Windows 10 and later
 static void run_curl(const std::wstring & args, const std::function<void()> & tick) {
     wchar_t system[MAX_PATH];
@@ -273,63 +247,13 @@ static void run_curl(const std::wstring & args, const std::function<void()> & ti
     }
 }
 
-static fs::path download_model() {
-    const fs::path models = app_dir() / "models", dir = models / "download";
-    const fs::path out    = models / "flux2-klein-4b-q8_0.gguf";
-    fs::create_directories(dir);
-
-    uint64_t total = 0, done = 0;
-    for (const auto & f : MODEL_FILES) {
-        total += f.size;
-        done += std::max(size_of(dir / f.name), size_of(dir / (std::string(f.name) + ".part")));
-    }
-    const uint64_t needed = total - std::min(done, total) + 8000000000ull;
-    if (fs::space(dir).available < needed) {
-        throw std::runtime_error("not enough disk space: " + std::to_string(needed / 1000000000 + 1) +
-                                 " GB have to be free for the download, 8 GB of it are needed permanently");
-    }
-
-    done = 0;
-    for (const auto & f : MODEL_FILES) {
-        const fs::path target = dir / f.name;
-        fs::path       part   = target;
-        part += L".part";
-        fs::create_directories(target.parent_path());
-        if (size_of(target) != f.size) {
-            if (size_of(part) > f.size) {
-                fs::remove(part);
-            }
-            if (size_of(part) < f.size) {
-                const std::wstring url = L"https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/resolve/main/";
-                run_curl(L"-fL --retry 5 --retry-delay 3 -C - -o \"" + part.wstring() + L"\" \"" + url +
-                             to_wide(f.name) + L"\"",
-                         [&] {
-                             wchar_t buf[128];
-                             swprintf(buf, 128, L"Downloading the model: %.1f of %.1f GB",
-                                      (done + size_of(part)) / 1e9, total / 1e9);
-                             post_status(buf);
-                         });
-            }
-            if (size_of(part) != f.size) {
-                fs::remove(part);
-                throw std::runtime_error("the downloaded file has the wrong size, please try again");
-            }
-            fs::rename(part, target);
-        }
-        done += f.size;
-    }
-
-    // a temporary name until it is complete, so that a half written model is never used
-    fs::path tmp = out;
-    tmp += L".tmp";
-    flux2_convert(to_utf8(dir.wstring()), to_utf8(tmp.wstring()), GGML_TYPE_Q8_0,
-                  std::max(1, (int) std::thread::hardware_concurrency()), [](int i, int n, const char *) {
-                      post_status(L"Converting the model: " + std::to_wstring(i * 100 / n) + L"%");
-                  });
-    fs::rename(tmp, out);
-    std::error_code ec;
-    fs::remove_all(dir, ec); // only holds what was downloaded above
-    return out;
+static fs::path download() {
+    return download_model(
+        app_dir() / "models",
+        [](const std::string & url, const fs::path & file, const std::function<void()> & tick) {
+            run_curl(L"-fL --retry 5 --retry-delay 3 -C - -o \"" + file.wstring() + L"\" \"" + to_wide(url) + L"\"", tick);
+        },
+        [](const std::string & text) { post_status(to_wide(text)); });
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -354,63 +278,6 @@ struct job {
     image_u8    photo; // empty without a photo
     int         size;
     bool        gpu;
-};
-
-struct run_log {
-    std::string error, device;
-
-    // seconds spent on the current image
-    double              loading = 0, prompt = 0, photo = 0, finish = 0, total = 0;
-    double              gpu_free = -1;    // lowest free graphics memory in GB
-    double              loading_part = 0; // loading since the last completed part, which includes it
-    std::vector<double> steps;
-
-    // Takes the times from the messages of the library
-    void read_times(const char * text) {
-        double t = 0;
-        auto   part = [&](double & out) {
-            out          = std::max(0.0, t - loading_part);
-            loading_part = 0;
-        };
-        if (sscanf(text, " loaded %*s %*f MB in %lf", &t) == 1) {
-            loading += t;
-            loading_part += t;
-        } else if (sscanf(text, " step %*d/%*d in %lf", &t) == 1) {
-            steps.push_back(t);
-        } else if (sscanf(text, "encode prompt: %lf", &t) == 1) {
-            part(prompt);
-        } else if (sscanf(text, "encode images: %lf", &t) == 1) {
-            part(photo);
-        } else if (strncmp(text, "denoise:", 8) == 0) {
-            loading_part = 0;
-        } else if (sscanf(text, "decode image: %lf", &t) == 1) {
-            part(finish);
-        } else if (sscanf(text, "graphics memory: %lf", &t) == 1) {
-            gpu_free = t;
-        } else if (sscanf(text, "total: %lf", &t) == 1) {
-            total = t;
-        }
-    }
-
-    std::wstring times() const {
-        auto num = [](double t) {
-            wchar_t buf[32];
-            swprintf(buf, 32, t < 10 ? L"%.2f" : L"%.1f", t);
-            return std::wstring(buf);
-        };
-        std::wstring s = L"Time: " + num(total) + L" s (loading " + num(loading) + L", prompt " + num(prompt);
-        if (photo > 0) {
-            s += L", photo " + num(photo);
-        }
-        for (size_t i = 0; i < steps.size(); i++) {
-            s += (i ? L" + " : L", steps ") + num(steps[i]);
-        }
-        s += L", finishing " + num(finish) + L")";
-        if (gpu_free >= 0) {
-            s += L"\nFree graphics memory: " + num(gpu_free) + L" GB at the lowest";
-        }
-        return s;
-    }
 };
 
 // Only one background job runs at a time. It owns these while g_busy is set, the window does otherwise
@@ -527,7 +394,7 @@ static void generate(const job & j, outcome & result) {
     fs::create_directories(dir);
     save_png(img, dir / name);
     result.image  = dir / name;
-    result.times  = g_log.times();
+    result.times  = to_wide(g_log.times());
     result.device = to_wide(g_log.device);
 }
 
@@ -818,7 +685,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     g_busy = true;
                     SetWindowTextW(g_status, L"Starting the download...");
                     update_controls();
-                    start_work([](outcome & r) { r.model = download_model(); });
+                    start_work([](outcome & r) { r.model = download(); });
                     break;
                 case ID_OPEN:
                     ShellExecuteW(hwnd, L"open", (app_dir() / "output").c_str(), nullptr, nullptr, SW_SHOWNORMAL);

@@ -1,0 +1,130 @@
+name: Mac app
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**', 'examples/windows/**', '.github/workflows/windows.yml']
+  release:
+    types: [published] # adds the app to the release
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Tag of an existing release to add the app to
+        type: string
+        default: ''
+      full_test:
+        description: Also download the model and create images with Metal
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15 # Apple silicon
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Build
+        run: |
+          cmake -B build -DGGML_NATIVE=OFF
+          cmake --build build -j 4
+          ctest --test-dir build --output-on-failure
+      - name: Package
+        run: |
+          mkdir dist
+          cp -R "build/bin/FLUX.2 klein.app" dist/
+          # not signed by a registered developer, but macOS needs at least this on Apple silicon
+          codesign --force --sign - "dist/FLUX.2 klein.app"
+          codesign --verify --verbose "dist/FLUX.2 klein.app"
+          otool -L "dist/FLUX.2 klein.app/Contents/MacOS/FLUX.2 klein"
+          plutil -lint "dist/FLUX.2 klein.app/Contents/Info.plist"
+          ditto -c -k --keepParent "dist/FLUX.2 klein.app" flux2-app-mac.zip
+      - name: Start the app
+        run: |
+          mkdir shots
+          FLUX2_APP_TEST=$PWD/shots FLUX2_APP_PHOTO=$PWD/docs/example.jpg \
+            perl -e 'alarm 60; exec @ARGV' "dist/FLUX.2 klein.app/Contents/MacOS/FLUX.2 klein"
+          ls -l shots
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flux2-app-mac
+          path: flux2-app-mac.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-tools
+          path: |
+            build/bin/flux2-cli
+            build/bin/flux2-convert
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-screenshots
+          path: shots
+
+  full-test:
+    if: inputs.full_test
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*mac*'
+          merge-multiple: true
+      - name: Get the model
+        run: |
+          df -h / ; sysctl hw.memsize machdep.cpu.brand_string
+          chmod +x flux2-cli flux2-convert
+          ./scripts/download-model.sh weights
+          ./flux2-convert weights q4_k.gguf q4_K
+          rm -rf weights
+      - name: Metal gives the same image as the CPU
+        run: |
+          sips -z 256 256 -s format jpeg docs/example.jpg --out small.jpg
+          mkdir m c
+          run() { FLUX2_DUMP_DIR=$1 ./flux2-cli -m q4_k.gguf -p "Make it a watercolor painting" -i small.jpg -s 1 -o $1/image.bmp "${@:2}"; }
+          run m
+          run c --cpu
+          python3 tests/compare-bmp.py m/image.bmp c/image.bmp 15
+      - name: Load, create, edit and unload in the app
+        run: |
+          mkdir -p "$HOME/Library/Application Support/FLUX.2 klein" shots
+          mv q4_k.gguf "$HOME/Library/Application Support/FLUX.2 klein/"
+          ditto -x -k flux2-app-mac.zip .
+          FLUX2_APP_TEST=$PWD/shots FLUX2_APP_PHOTO=$PWD/docs/example.jpg \
+            perl -e 'alarm 3000; exec @ARGV' "FLUX.2 klein.app/Contents/MacOS/FLUX.2 klein"
+          ls -l "$HOME/Pictures/FLUX.2 klein"
+          cp "$HOME/Pictures/FLUX.2 klein/"*.png shots/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-full-test-results
+          path: |
+            shots
+            m/image.bmp
+            c/image.bmp
+
+  release:
+    # after the full test, if that was requested
+    if: >-
+      !cancelled() && needs.build.result == 'success' && needs.full-test.result != 'failure' &&
+      (github.event_name == 'release' || inputs.release_tag)
+    needs: [build, full-test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: flux2-app-mac
+      - name: Add the app to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+        run: gh release upload "$TAG" flux2-app-mac.zip --clobber --repo "$GITHUB_REPOSITORY"
