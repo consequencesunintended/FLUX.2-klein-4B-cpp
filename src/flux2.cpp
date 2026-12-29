@@ -794,13 +794,35 @@ struct vae_builder {
     const weights & w;
     ggml_context *  ctx;
     bool            flash;
+    bool            align; // see conv()
 
     ggml_tensor * per_channel(ggml_tensor * t) { return ggml_reshape_3d(ctx, t, 1, 1, t->ne[0]); }
 
     ggml_tensor * conv(const std::string & name, ggml_tensor * x, int stride = 1, int pad = -1) {
         ggml_tensor * k = w.get(name + ".weight");
         const int     p = pad >= 0 ? pad : (int) k->ne[0] / 2;
+        // The Vulkan backend computes blocks of up to 256 output pixels, and can be much slower if they do
+        // not divide the image. Zeros on the right and at the bottom, where the convolution assumes zeros anyway, make
+        // the size fit without changing the result. They are cut off again.
+        const int64_t w0 = (x->ne[0] + 2 * p - k->ne[0]) / stride + 1, h0 = (x->ne[1] + 2 * p - k->ne[1]) / stride + 1;
+        int64_t       w1 = w0, h1 = h0;
+        if (align && w0 * h0 % 256 != 0) {
+            w1 = GGML_PAD(w0, 16);
+            h1 = GGML_PAD(h0, 16);
+            for (int64_t i = w0; i < w0 + 32; i++) {
+                for (int64_t j = h0; j < h0 + 32; j++) {
+                    if (i * j % 256 == 0 && i * j < w1 * h1) {
+                        w1 = i;
+                        h1 = j;
+                    }
+                }
+            }
+            x = ggml_pad(ctx, x, (int) (w1 - w0) * stride, (int) (h1 - h0) * stride, 0, 0);
+        }
         x = ggml_conv_2d_direct(ctx, k, x, stride, stride, p, p, 1, 1);
+        if (w1 != w0 || h1 != h0) {
+            x = ggml_cont(ctx, ggml_view_3d(ctx, x, w0, h0, x->ne[2], x->nb[1], x->nb[2], 0));
+        }
         return ggml_add(ctx, x, per_channel(w.get(name + ".bias")));
     }
 
@@ -905,7 +927,8 @@ static latents encode_image(const flux2_context & c, const image_u8 & img) {
     }
 
     graph              g;
-    ggml_tensor *      out = vae_builder { c.vae, g.ctx, c.params.flash_attn }.encode(g.input(GGML_TYPE_F32, pixels.data(), img.w, img.h, 3));
+    ggml_tensor *      in  = g.input(GGML_TYPE_F32, pixels.data(), img.w, img.h, 3);
+    ggml_tensor *      out = vae_builder { c.vae, g.ctx, c.params.flash_attn, c.backends.size() > 1 }.encode(in);
     std::vector<float> moments;
     g.prepare(c, out);
     g.compute(c, out, moments);
@@ -929,7 +952,7 @@ static image_u8 decode_image(const flux2_context & c, const latents & z) {
 
     graph              g;
     ggml_tensor *      x   = g.input(GGML_TYPE_F32, in.data(), z.cols * 2, z.rows * 2, LATENT_CHANNELS / 4);
-    ggml_tensor *      out = vae_builder { c.vae, g.ctx, c.params.flash_attn }.decode(x);
+    ggml_tensor *      out = vae_builder { c.vae, g.ctx, c.params.flash_attn, c.backends.size() > 1 }.decode(x);
     std::vector<float> pixels;
     g.prepare(c, out);
     g.compute(c, out, pixels);
