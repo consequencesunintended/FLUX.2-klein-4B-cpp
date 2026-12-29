@@ -260,7 +260,7 @@ void flux2_context::load(weights & w) const {
             ggml_backend_tensor_set(t, tmp.data(), 0, size);
         }
     }
-    log("  loaded %-4s %5.0f MB in %.1f s\n", w.prefix.c_str(), total / 1e6, (ggml_time_us() - t0) / 1e6);
+    log("  loaded %-4s %5.0f MB in %.2f s\n", w.prefix.c_str(), total / 1e6, (ggml_time_us() - t0) / 1e6);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -645,7 +645,7 @@ static latents denoise(const flux2_context & c, const std::vector<float> & text,
         for (size_t i = 0; i < velocity.size(); i++) {
             x[i] += (sigmas[s + 1] - sigmas[s]) * velocity[i];
         }
-        c.log("  step %d/%d in %.1f s\n", s + 1, steps, (ggml_time_us() - t0) / 1e6);
+        c.log("  step %d/%d in %.2f s\n", s + 1, steps, (ggml_time_us() - t0) / 1e6);
     }
 
     x.resize((size_t) n_out * LATENT_CHANNELS);
@@ -880,7 +880,7 @@ static image_u8 generate(flux2_context & c, const flux2_params & p) {
     int64_t       t0    = start;
     auto          lap   = [&](const char * what) {
         const int64_t now = ggml_time_us();
-        c.log("%s: %.1f s\n", what, (now - t0) / 1e6);
+        c.log("%s: %.2f s\n", what, (now - t0) / 1e6);
         t0 = now;
     };
 
@@ -911,7 +911,7 @@ static image_u8 generate(flux2_context & c, const flux2_params & p) {
     image_u8 result = decode_image(c, z);
     done(c.vae);
     lap("decode image");
-    c.log("total: %.1f s\n", (ggml_time_us() - start) / 1e6);
+    c.log("total: %.2f s\n", (ggml_time_us() - start) / 1e6);
     return result;
 }
 

@@ -29,6 +29,8 @@ The app normally loads the model for each image and frees the memory afterwards.
 instead, which saves the loading time for every further image but needs about 8 GB of memory (graphics memory in the
 graphics card version). *Unload model* frees it.
 
+After each image the app shows how long loading, reading the prompt and the photo, each step and finishing took.
+
 Put it in a folder of its own. On first use it downloads the model (16 GB, 24 GB of free disk space needed, 8 GB kept).
 Results are saved to the `output` folder next to it. Windows may warn about an unknown publisher because the file is
 not signed: *More info*, *Run anyway*.

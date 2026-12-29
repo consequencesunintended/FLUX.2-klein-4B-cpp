@@ -59,6 +59,7 @@ enum {
 
 struct outcome {
     std::wstring error;
+    std::wstring times;  // how long each part of the image took
     std::wstring device; // what the image was computed on, e.g. "GPU: NVIDIA GeForce RTX 4070"
     fs::path     image; // set after generating
     fs::path     model; // set after downloading
@@ -357,6 +358,52 @@ struct job {
 
 struct run_log {
     std::string error, device;
+
+    // seconds spent on the current image
+    double              loading = 0, prompt = 0, photo = 0, finish = 0, total = 0;
+    double              loading_part = 0; // loading since the last completed part, which includes it
+    std::vector<double> steps;
+
+    // Takes the times from the messages of the library
+    void read_times(const char * text) {
+        double t = 0;
+        auto   part = [&](double & out) {
+            out          = std::max(0.0, t - loading_part);
+            loading_part = 0;
+        };
+        if (sscanf(text, " loaded %*s %*f MB in %lf", &t) == 1) {
+            loading += t;
+            loading_part += t;
+        } else if (sscanf(text, " step %*d/%*d in %lf", &t) == 1) {
+            steps.push_back(t);
+        } else if (sscanf(text, "encode prompt: %lf", &t) == 1) {
+            part(prompt);
+        } else if (sscanf(text, "encode images: %lf", &t) == 1) {
+            part(photo);
+        } else if (strncmp(text, "denoise:", 8) == 0) {
+            loading_part = 0;
+        } else if (sscanf(text, "decode image: %lf", &t) == 1) {
+            part(finish);
+        } else if (sscanf(text, "total: %lf", &t) == 1) {
+            total = t;
+        }
+    }
+
+    std::wstring times() const {
+        auto num = [](double t) {
+            wchar_t buf[32];
+            swprintf(buf, 32, t < 10 ? L"%.2f" : L"%.1f", t);
+            return std::wstring(buf);
+        };
+        std::wstring s = L"Time: " + num(total) + L" s (loading " + num(loading) + L", prompt " + num(prompt);
+        if (photo > 0) {
+            s += L", photo " + num(photo);
+        }
+        for (size_t i = 0; i < steps.size(); i++) {
+            s += (i ? L" + " : L", steps ") + num(steps[i]);
+        }
+        return s + L", finishing " + num(finish) + L")";
+    }
 };
 
 // Only one background job runs at a time. It owns these while g_busy is set, the window does otherwise
@@ -369,6 +416,7 @@ static void on_log(const char * text, void *) {
     const std::string  s      = text;
     static const char  prefix[] = "flux2: error: ";
     int                step = 0, steps = 0;
+    g_log.read_times(text);
     if (s.rfind(prefix, 0) == 0) {
         g_log.error = s.substr(strlen(prefix));
     } else if (s.rfind("using ", 0) == 0) {
@@ -426,7 +474,9 @@ static void generate(const job & j, outcome & result) {
         temporary = open_model(j.model, j.gpu);
         ctx       = temporary.get();
     }
-    g_log.error.clear();
+    const std::string device = g_log.device;
+    g_log                    = {};
+    g_log.device             = device;
     post_status(L"Reading the prompt...\nRunning on " + to_wide(g_log.device));
 
     flux2_params p = flux2_default_params();
@@ -470,6 +520,7 @@ static void generate(const job & j, outcome & result) {
     fs::create_directories(dir);
     save_png(img, dir / name);
     result.image  = dir / name;
+    result.times  = g_log.times();
     result.device = to_wide(g_log.device);
 }
 
@@ -564,7 +615,8 @@ static void on_done(std::unique_ptr<outcome> r) {
         SetWindowTextW(g_status, (L"The model is loaded and stays in memory.\nRunning on " + r->device).c_str());
     } else {
         g_result_image = load_bitmap(r->image);
-        SetWindowTextW(g_status, (L"Saved as output\\" + r->image.filename().wstring() + L"\nMade on " + r->device).c_str());
+        SetWindowTextW(g_status, (L"Saved as output\\" + r->image.filename().wstring() + L"\nMade on " + r->device + L"\n" +
+                                  r->times).c_str());
     }
     update_controls();
 }
@@ -627,7 +679,7 @@ static void layout() {
     place(g_no_photo, m + half + m, half, row);
     y += row + m;
     // the photo takes the space that is left
-    const int below = (row + m) * (g_gpu ? 5 : 4) + dpi(18) + dpi(64) + m * 2;
+    const int below = (row + m) * (g_gpu ? 5 : 4) + dpi(22) + dpi(90) + m * 2;
     const int photo = std::max(dpi(60), (int) c.bottom - y - below);
     g_photo_rect    = { m, y, m + w, y + photo };
     y += photo + m;
@@ -649,7 +701,7 @@ static void layout() {
     place(g_note, m, w, dpi(18));
     place(g_progress, m, w, dpi(14));
     y += dpi(22);
-    place(g_status, m, w, dpi(60));
+    place(g_status, m, w, dpi(90));
     g_result_rect = { m + w + m, m, std::max(c.right - m, (LONG) (m + w + m + 1)), std::max(c.bottom - m, (LONG) (m + 1)) };
     InvalidateRect(g_window, nullptr, TRUE);
 }
@@ -687,7 +739,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             layout();
             return 0;
         case WM_GETMINMAXINFO:
-            ((MINMAXINFO *) lp)->ptMinTrackSize = { dpi(700), dpi(660) };
+            ((MINMAXINFO *) lp)->ptMinTrackSize = { dpi(700), dpi(690) };
             return 0;
         case WM_CTLCOLORSTATIC:
             SetBkMode((HDC) wp, TRANSPARENT);
@@ -816,7 +868,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     wc.lpszClassName = L"flux2-app";
     RegisterClassExW(&wc);
     CreateWindowExW(0, wc.lpszClassName, TITLE, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT,
-                    CW_USEDEFAULT, dpi(980), dpi(740), nullptr, nullptr, instance, nullptr);
+                    CW_USEDEFAULT, dpi(980), dpi(770), nullptr, nullptr, instance, nullptr);
     ShowWindow(g_window, show);
 
     // a photo can also be dropped on the program file
