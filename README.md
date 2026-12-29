@@ -26,8 +26,9 @@ The window title says which version it is, and the text at the bottom says what 
 "Running on GPU: NVIDIA GeForce RTX 4070". The graphics card version falls back to the CPU if it finds no graphics card.
 
 The app normally loads the model for each image and frees the memory afterwards. *Load model* keeps it in memory
-instead, which saves the loading time for every further image but needs about 8 GB of memory (graphics memory in the
-graphics card version). *Unload model* frees it.
+instead, which saves the loading time for every further image but needs about 8 GB of memory. The
+graphics card version keeps it in graphics memory, except for the text encoder (3.3 GB) if that would leave less than
+4 GB free: it then stays in main memory and is copied for each image. *Unload model* frees it.
 
 After each image the app shows how long loading, reading the prompt and the photo, each step and finishing took.
 

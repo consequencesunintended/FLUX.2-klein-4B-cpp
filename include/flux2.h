@@ -73,6 +73,7 @@ FLUX2_API struct flux2_context * flux2_init(const char * model_path, struct flux
 FLUX2_API void                   flux2_free(struct flux2_context * ctx);
 
 // Load all networks now and keep them in memory (sets keep_loaded), or release them again (clears it).
+// On a graphics card without enough memory for everything the text encoder is kept in main memory.
 // If loading fails, nothing stays loaded and the reason is logged.
 FLUX2_API bool flux2_load(struct flux2_context * ctx);
 FLUX2_API void flux2_unload(struct flux2_context * ctx);

@@ -37,6 +37,7 @@ static const int   TIME_DIM        = 256;
 static const float NORM_EPS        = 1e-6f;
 static const int   MAX_NODES       = 8192;
 static const int   LOAD_THREADS    = 4;
+static const double GPU_RESERVE    = 4e9;     // bytes needed on the GPU next to the weights for 1024x1024 images
 
 static std::string format(const char * fmt, ...) {
     char    buf[512];
@@ -93,6 +94,9 @@ struct weights {
     ggml_context_ptr                     ctx;
     std::vector<ggml_backend_buffer_ptr> buffers;
     std::map<std::string, ggml_tensor *> tensors;
+
+    // Copy in main memory by offset in the file. If there is one, the network is only on the GPU while it is used
+    std::map<size_t, std::vector<uint8_t>> ram;
 
     bool loaded() const { return !buffers.empty(); }
 
@@ -182,6 +186,33 @@ struct flux2_context {
     }
 
     void load(weights & w) const;
+    void load_all();
+    void unload_all();
+
+    std::vector<ggml_tensor *> find_metas(const weights & w) const {
+        std::vector<ggml_tensor *> metas;
+        for (ggml_tensor * t = ggml_get_first_tensor(meta.get()); t; t = ggml_get_next_tensor(meta.get(), t)) {
+            if (strncmp(t->name, w.prefix.c_str(), w.prefix.size()) == 0) {
+                metas.push_back(t);
+            }
+        }
+        return metas;
+    }
+
+    size_t file_offset(const char * name) const {
+        return gguf_get_data_offset(gguf.get()) + gguf_get_tensor_offset(gguf.get(), gguf_find_tensor(gguf.get(), name));
+    }
+
+    // Free memory in bytes if the network runs on a graphics card with its own memory, else a negative number
+    double gpu_free() const {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backends.front().get());
+        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            return -1;
+        }
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        return (double) free;
+    }
 };
 
 // The CPU backend has buffer types that rearrange quantized matrices for faster multiplication.
@@ -220,12 +251,7 @@ void flux2_context::load(weights & w) const {
     ggml_backend_t     be  = backends.front().get();
     ggml_backend_dev_t dev = ggml_backend_get_device(be);
 
-    std::vector<ggml_tensor *> metas;
-    for (ggml_tensor * t = ggml_get_first_tensor(meta.get()); t; t = ggml_get_next_tensor(meta.get(), t)) {
-        if (strncmp(t->name, w.prefix.c_str(), w.prefix.size()) == 0) {
-            metas.push_back(t);
-        }
-    }
+    const std::vector<ggml_tensor *> metas = find_metas(w);
 
     w.ctx.reset(ggml_init({ ggml_tensor_overhead() * (metas.size() + 1), nullptr, true }));
     std::map<ggml_backend_buffer_type_t, std::vector<ggml_tensor *>> by_buft;
@@ -276,8 +302,7 @@ void flux2_context::load(weights & w) const {
     };
     std::vector<item> items;
     for (auto & it : w.tensors) {
-        const int64_t id = gguf_find_tensor(gguf.get(), it.first.c_str());
-        items.push_back({ it.second, gguf_get_data_offset(gguf.get()) + gguf_get_tensor_offset(gguf.get(), id) });
+        items.push_back({ it.second, file_offset(it.first.c_str()) });
     }
     std::sort(items.begin(), items.end(), [](const item & a, const item & b) { return a.offset < b.offset; });
 
@@ -296,15 +321,22 @@ void flux2_context::load(weights & w) const {
                     file.read(t->data, items[i].offset, size);
                     continue;
                 }
-                if (tmp.size() < size) {
-                    tmp.resize(size);
+                const auto      in_ram = w.ram.find(items[i].offset);
+                const uint8_t * data   = nullptr;
+                if (in_ram != w.ram.end()) {
+                    data = in_ram->second.data();
+                } else {
+                    if (tmp.size() < size) {
+                        tmp.resize(size);
+                    }
+                    file.read(tmp.data(), items[i].offset, size);
+                    data = tmp.data();
                 }
-                file.read(tmp.data(), items[i].offset, size);
                 std::unique_lock<std::mutex> lock(mutex, std::defer_lock);
                 if (!on_cpu) {
                     lock.lock();
                 }
-                ggml_backend_tensor_set(t, tmp.data(), 0, size);
+                ggml_backend_tensor_set(t, data, 0, size);
             }
         } catch (...) {
             next = items.size();
@@ -327,6 +359,43 @@ void flux2_context::load(weights & w) const {
         std::rethrow_exception(error);
     }
     log("  loaded %-4s %5.0f MB in %.2f s\n", w.prefix.c_str(), total / 1e6, (ggml_time_us() - t0) / 1e6);
+}
+
+void flux2_context::unload_all() {
+    ggml_backend_sched_reset(sched.get());
+    for (weights * w : { &te, &dit, &vae }) {
+        w->unload();
+        w->ram.clear();
+    }
+}
+
+// Loads the networks to keep them. The text encoder is only needed for a moment. If it would leave too little memory on
+// the graphics card, where the system then swaps and everything gets slow, it is kept in main memory instead.
+void flux2_context::load_all() {
+    load(dit);
+    load(vae);
+    if (te.loaded() || !te.ram.empty()) {
+        return;
+    }
+    const std::vector<ggml_tensor *> metas = find_metas(te);
+    double                           size  = 0;
+    for (const ggml_tensor * t : metas) {
+        size += (double) ggml_nbytes(t);
+    }
+    const double free = gpu_free();
+    if (free < 0 || free - size >= GPU_RESERVE) {
+        load(te);
+        return;
+    }
+    const int64_t t0 = ggml_time_us();
+    file_reader   file(path);
+    for (const ggml_tensor * t : metas) {
+        const size_t           offset = file_offset(t->name);
+        std::vector<uint8_t> & data   = te.ram[offset];
+        data.resize(ggml_nbytes(t));
+        file.read(data.data(), offset, data.size());
+    }
+    log("  kept te. in main memory, %.1f s\n", (ggml_time_us() - t0) / 1e6);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -903,9 +972,7 @@ static void handle_error(flux2_context & c, const std::exception & e) {
     if (c.sched) {
         ggml_backend_sched_reset(c.sched.get());
         if (!c.params.keep_loaded) {
-            c.te.unload();
-            c.dit.unload();
-            c.vae.unload();
+            c.unload_all();
         }
     }
 }
@@ -936,9 +1003,11 @@ static image_u8 generate(flux2_context & c, const flux2_params & p) {
     }
 
     // Networks are only in memory while they are needed, unless keep_loaded is set
-    auto done = [&](weights & w) {
+    double gpu_free = c.gpu_free();
+    auto   done     = [&](weights & w) {
+        gpu_free = std::min(gpu_free, c.gpu_free()); // the memory for the computation is still allocated
         ggml_backend_sched_reset(c.sched.get());
-        if (!c.params.keep_loaded) {
+        if (!c.params.keep_loaded || !w.ram.empty()) {
             w.unload();
         }
     };
@@ -977,6 +1046,9 @@ static image_u8 generate(flux2_context & c, const flux2_params & p) {
     image_u8 result = decode_image(c, z);
     done(c.vae);
     lap("decode image");
+    if (gpu_free >= 0) {
+        c.log("graphics memory: %.1f GB free at the lowest\n", gpu_free / 1e9);
+    }
     c.log("total: %.2f s\n", (ggml_time_us() - start) / 1e6);
     return result;
 }
@@ -1094,9 +1166,7 @@ bool flux2_load(flux2_context * ctx) {
         if (ctx->gpu_lost) {
             fail(GPU_LOST);
         }
-        ctx->load(ctx->te);
-        ctx->load(ctx->dit);
-        ctx->load(ctx->vae);
+        ctx->load_all();
         ctx->params.keep_loaded = true;
         return true;
     } catch (const std::exception & e) {
@@ -1112,10 +1182,7 @@ void flux2_unload(flux2_context * ctx) {
     if (ctx->gpu_lost) {
         return;
     }
-    ggml_backend_sched_reset(ctx->sched.get());
-    ctx->te.unload();
-    ctx->dit.unload();
-    ctx->vae.unload();
+    ctx->unload_all();
     ctx->params.keep_loaded = false;
 }
 

@@ -361,6 +361,7 @@ struct run_log {
 
     // seconds spent on the current image
     double              loading = 0, prompt = 0, photo = 0, finish = 0, total = 0;
+    double              gpu_free = -1;    // lowest free graphics memory in GB
     double              loading_part = 0; // loading since the last completed part, which includes it
     std::vector<double> steps;
 
@@ -384,6 +385,8 @@ struct run_log {
             loading_part = 0;
         } else if (sscanf(text, "decode image: %lf", &t) == 1) {
             part(finish);
+        } else if (sscanf(text, "graphics memory: %lf", &t) == 1) {
+            gpu_free = t;
         } else if (sscanf(text, "total: %lf", &t) == 1) {
             total = t;
         }
@@ -402,7 +405,11 @@ struct run_log {
         for (size_t i = 0; i < steps.size(); i++) {
             s += (i ? L" + " : L", steps ") + num(steps[i]);
         }
-        return s + L", finishing " + num(finish) + L")";
+        s += L", finishing " + num(finish) + L")";
+        if (gpu_free >= 0) {
+            s += L"\nFree graphics memory: " + num(gpu_free) + L" GB at the lowest";
+        }
+        return s;
     }
 };
 
@@ -679,7 +686,7 @@ static void layout() {
     place(g_no_photo, m + half + m, half, row);
     y += row + m;
     // the photo takes the space that is left
-    const int below = (row + m) * (g_gpu ? 5 : 4) + dpi(22) + dpi(90) + m * 2;
+    const int below = (row + m) * (g_gpu ? 5 : 4) + dpi(22) + dpi(106) + m * 2;
     const int photo = std::max(dpi(60), (int) c.bottom - y - below);
     g_photo_rect    = { m, y, m + w, y + photo };
     y += photo + m;
@@ -701,7 +708,7 @@ static void layout() {
     place(g_note, m, w, dpi(18));
     place(g_progress, m, w, dpi(14));
     y += dpi(22);
-    place(g_status, m, w, dpi(90));
+    place(g_status, m, w, dpi(106));
     g_result_rect = { m + w + m, m, std::max(c.right - m, (LONG) (m + w + m + 1)), std::max(c.bottom - m, (LONG) (m + 1)) };
     InvalidateRect(g_window, nullptr, TRUE);
 }
@@ -739,7 +746,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             layout();
             return 0;
         case WM_GETMINMAXINFO:
-            ((MINMAXINFO *) lp)->ptMinTrackSize = { dpi(700), dpi(690) };
+            ((MINMAXINFO *) lp)->ptMinTrackSize = { dpi(700), dpi(706) };
             return 0;
         case WM_CTLCOLORSTATIC:
             SetBkMode((HDC) wp, TRANSPARENT);
@@ -868,7 +875,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     wc.lpszClassName = L"flux2-app";
     RegisterClassExW(&wc);
     CreateWindowExW(0, wc.lpszClassName, TITLE, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT,
-                    CW_USEDEFAULT, dpi(980), dpi(770), nullptr, nullptr, instance, nullptr);
+                    CW_USEDEFAULT, dpi(980), dpi(786), nullptr, nullptr, instance, nullptr);
     ShowWindow(g_window, show);
 
     // a photo can also be dropped on the program file
