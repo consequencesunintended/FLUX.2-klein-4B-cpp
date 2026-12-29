@@ -9,6 +9,7 @@
 #include "tokenizer.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -19,6 +20,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -34,6 +36,7 @@ static const int   ROPE_AXIS_DIM   = 32;      // 4 axes: image index, row, colum
 static const int   TIME_DIM        = 256;
 static const float NORM_EPS        = 1e-6f;
 static const int   MAX_NODES       = 8192;
+static const int   LOAD_THREADS    = 4;
 
 static std::string format(const char * fmt, ...) {
     char    buf[512];
@@ -57,6 +60,32 @@ static void emit_log(const flux2_context_params & params, const std::string & te
 
 // ---------------------------------------------------------------------------------------------------------------------
 // model file
+
+// Reads large blocks without the buffering of the standard library, which splits them into small pieces on Windows
+class file_reader {
+  public:
+    explicit file_reader(const std::string & path) : path(path), file(fopen(path.c_str(), "rb"), fclose) {
+        if (!file) {
+            fail("cannot open " + path);
+        }
+        setvbuf(file.get(), nullptr, _IONBF, 0);
+    }
+
+    void read(void * out, size_t offset, size_t size) {
+#ifdef _WIN32
+        const bool ok = _fseeki64(file.get(), (int64_t) offset, SEEK_SET) == 0;
+#else
+        const bool ok = fseeko(file.get(), (off_t) offset, SEEK_SET) == 0;
+#endif
+        if (!ok || fread(out, 1, size, file.get()) != size) {
+            fail("cannot read " + path + ", the file may be incomplete");
+        }
+    }
+
+  private:
+    std::string                              path;
+    std::unique_ptr<FILE, int (*)(FILE *)> file;
+};
 
 // Weights of one network: text encoder ("te."), transformer ("dit.") or VAE ("vae.")
 struct weights {
@@ -239,26 +268,63 @@ void flux2_context::load(weights & w) const {
         }
     }
 
-    std::ifstream        file(path, std::ios::binary);
-    std::vector<uint8_t> tmp;
+    // Several threads read tensors in the order of the file. While one uploads its tensor to the GPU or rearranges it
+    // for the CPU, the others keep reading.
+    struct item {
+        ggml_tensor * t;
+        size_t        offset;
+    };
+    std::vector<item> items;
     for (auto & it : w.tensors) {
-        ggml_tensor * t      = it.second;
-        const int64_t id     = gguf_find_tensor(gguf.get(), t->name);
-        const size_t  offset = gguf_get_data_offset(gguf.get()) + gguf_get_tensor_offset(gguf.get(), id);
-        const size_t  size   = ggml_nbytes(t);
-        const bool    direct = ggml_backend_buffer_is_host(t->buffer);
-        if (!direct) {
-            tmp.resize(std::max(tmp.size(), size));
+        const int64_t id = gguf_find_tensor(gguf.get(), it.first.c_str());
+        items.push_back({ it.second, gguf_get_data_offset(gguf.get()) + gguf_get_tensor_offset(gguf.get(), id) });
+    }
+    std::sort(items.begin(), items.end(), [](const item & a, const item & b) { return a.offset < b.offset; });
+
+    std::atomic<size_t> next { 0 };
+    std::mutex          mutex; // for the GPU and `error`
+    std::exception_ptr  error;
+    const bool          on_cpu = ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+    auto                read   = [&]() {
+        try {
+            file_reader          file(path);
+            std::vector<uint8_t> tmp;
+            for (size_t i; (i = next++) < items.size();) {
+                ggml_tensor * t    = items[i].t;
+                const size_t  size = ggml_nbytes(t);
+                if (ggml_backend_buffer_is_host(t->buffer)) {
+                    file.read(t->data, items[i].offset, size);
+                    continue;
+                }
+                if (tmp.size() < size) {
+                    tmp.resize(size);
+                }
+                file.read(tmp.data(), items[i].offset, size);
+                std::unique_lock<std::mutex> lock(mutex, std::defer_lock);
+                if (!on_cpu) {
+                    lock.lock();
+                }
+                ggml_backend_tensor_set(t, tmp.data(), 0, size);
+            }
+        } catch (...) {
+            next = items.size();
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!error) {
+                error = std::current_exception();
+            }
         }
-        file.seekg((std::streamoff) offset);
-        file.read(direct ? (char *) t->data : (char *) tmp.data(), (std::streamsize) size);
-        if (!file) {
-            w.unload();
-            fail("cannot read " + path + ", the file may be incomplete");
-        }
-        if (!direct) {
-            ggml_backend_tensor_set(t, tmp.data(), 0, size);
-        }
+    };
+    std::vector<std::thread> threads;
+    for (int i = 1; i < LOAD_THREADS; i++) {
+        threads.emplace_back(read);
+    }
+    read();
+    for (std::thread & t : threads) {
+        t.join();
+    }
+    if (error) {
+        w.unload();
+        std::rethrow_exception(error);
     }
     log("  loaded %-4s %5.0f MB in %.2f s\n", w.prefix.c_str(), total / 1e6, (ggml_time_us() - t0) / 1e6);
 }
