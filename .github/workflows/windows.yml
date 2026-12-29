@@ -111,6 +111,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           pattern: flux2-app-windows-*
@@ -121,4 +122,5 @@ jobs:
         run: |
           mv flux2-app-windows-cpu/flux2-app.exe flux2-app.exe
           mv flux2-app-windows-vulkan/flux2-app.exe flux2-app-vulkan.exe
-          gh release upload "$TAG" flux2-app.exe flux2-app-vulkan.exe --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" flux2-app.exe flux2-app-vulkan.exe \
+            LICENSE THIRD_PARTY_LICENSES.txt --clobber --repo "$GITHUB_REPOSITORY"

@@ -115,7 +115,21 @@ PyTorch, so a seed gives the same image as diffusers with a CPU generator and fl
 - prompts are cut at 512 tokens, and are expected in Unicode NFC form, which is what keyboards produce
 - no LoRA, no prompt upsampling
 
-## Licenses
+## License
 
-The FLUX.2 [klein] 4B weights are released by Black Forest Labs under Apache 2.0. Third-party code: ggml (MIT),
-[nlohmann/json](https://github.com/nlohmann/json) (MIT), [stb](https://github.com/nothings/stb) (public domain).
+The code in this repository is released under the [Apache License 2.0](LICENSE), the license of the model it runs and
+of [diffusers](https://github.com/huggingface/diffusers), whose behavior it reproduces. You may use, change and sell
+it, as long as you keep the license and copyright notices and say what you changed.
+
+| Part | License |
+|---|---|
+| this code | Apache 2.0 |
+| [FLUX.2 \[klein\] 4B weights](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B), downloaded separately | Apache 2.0 |
+| [ggml](https://github.com/ggml-org/ggml) | MIT |
+| [nlohmann/json](https://github.com/nlohmann/json) | MIT |
+| [stb](https://github.com/nothings/stb) | MIT or public domain |
+
+If you pass on the programs, include [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt).
+
+Apache 2.0 covers the 4B model only: the FLUX.2 [klein] 9B weights have a non-commercial license. FLUX is a trademark of
+Black Forest Labs. This is an independent project, not made or endorsed by them.
