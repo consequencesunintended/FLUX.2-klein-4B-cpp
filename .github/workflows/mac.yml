@@ -42,18 +42,27 @@ jobs:
           codesign --verify --verbose "dist/FLUX.2 klein.app"
           otool -L "dist/FLUX.2 klein.app/Contents/MacOS/FLUX.2 klein"
           plutil -lint "dist/FLUX.2 klein.app/Contents/Info.plist"
-          ditto -c -k --keepParent "dist/FLUX.2 klein.app" flux2-app-mac.zip
+          ln -s /Applications dist/Applications # to drag the app to
+          for i in 1 2 3 4 5; do # sometimes fails with "Resource busy"
+            hdiutil create -volname "FLUX.2 klein" -srcfolder dist -fs HFS+ -format UDZO -ov flux2-app-mac.dmg && break
+            sleep 5
+          done
+          hdiutil verify flux2-app-mac.dmg
       - name: Start the app
         run: |
           mkdir shots
+          hdiutil attach flux2-app-mac.dmg -nobrowse -readonly -mountpoint "$PWD/mnt"
+          ls -l mnt
+          test "$(readlink mnt/Applications)" = /Applications
+          codesign --verify --verbose "mnt/FLUX.2 klein.app"
           FLUX2_APP_TEST=$PWD/shots FLUX2_APP_PHOTO=$PWD/docs/example.jpg \
-            perl -e 'alarm 60; exec { $ARGV[0] } @ARGV or die "cannot start: $!"' "dist/FLUX.2 klein.app/Contents/MacOS/FLUX.2 klein"
+            perl -e 'alarm 60; exec { $ARGV[0] } @ARGV or die "cannot start: $!"' "mnt/FLUX.2 klein.app/Contents/MacOS/FLUX.2 klein"
           ls -l shots
           test -s shots/start.png
       - uses: actions/upload-artifact@v4
         with:
           name: flux2-app-mac
-          path: flux2-app-mac.zip
+          path: flux2-app-mac.dmg
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
@@ -97,9 +106,9 @@ jobs:
         run: |
           mkdir -p "$HOME/Library/Application Support/FLUX.2 klein" shots
           mv q4_k.gguf "$HOME/Library/Application Support/FLUX.2 klein/"
-          ditto -x -k flux2-app-mac.zip .
+          hdiutil attach flux2-app-mac.dmg -nobrowse -readonly -mountpoint "$PWD/mnt"
           FLUX2_APP_TEST=$PWD/shots FLUX2_APP_PHOTO=$PWD/docs/example.jpg \
-            perl -e 'alarm 5000; exec { $ARGV[0] } @ARGV or die "cannot start: $!"' "FLUX.2 klein.app/Contents/MacOS/FLUX.2 klein"
+            perl -e 'alarm 5000; exec { $ARGV[0] } @ARGV or die "cannot start: $!"' "mnt/FLUX.2 klein.app/Contents/MacOS/FLUX.2 klein"
           ls -l "$HOME/Pictures/FLUX.2 klein"
           for f in start load create edit unload; do test -s shots/$f.png; done
           test "$(ls "$HOME/Pictures/FLUX.2 klein/"*.png | wc -l)" -eq 2
@@ -130,4 +139,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
-        run: gh release upload "$TAG" flux2-app-mac.zip --clobber --repo "$GITHUB_REPOSITORY"
+        run: |
+          gh release upload "$TAG" flux2-app-mac.dmg --clobber --repo "$GITHUB_REPOSITORY"
+          # the same app was a .zip at first
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -qx flux2-app-mac.zip; then
+            gh release delete-asset "$TAG" flux2-app-mac.zip --yes --repo "$GITHUB_REPOSITORY"
+          fi

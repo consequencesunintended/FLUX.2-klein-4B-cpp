@@ -39,11 +39,11 @@ not signed: *More info*, *Run anyway*.
 
 ## Mac app
 
-The same program for Macs with Apple silicon (M1 or later) and macOS 13.3 or later: `flux2-app-mac.zip`, which
+The same program for Macs with Apple silicon (M1 or later) and macOS 13.3 or later: `flux2-app-mac.dmg`, which
 releases after v1.0.3 contain. It runs on the graphics chip with Metal. Tested on a virtual
 Mac so far, not on a real one yet.
 
-Unpack it and move the app to *Applications*. It is not signed by a registered developer, so macOS refuses to open it at
+Open it and drag the app to *Applications*. It is not signed by a registered developer, so macOS refuses to open it at
 first: try to open it once, then press *Open Anyway* in *System Settings > Privacy & Security*.
 
 On first use it downloads the model (16 GB, 24 GB of free disk space needed, 8 GB kept) to
