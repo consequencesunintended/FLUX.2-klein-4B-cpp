@@ -20,7 +20,8 @@ A small program with a window: type a prompt, optionally add a photo to edit, pr
 [latest release](../../releases/latest):
 
 - `flux2-app.exe` runs on any 64-bit PC with AVX2 (most since 2013)
-- `flux2-app-vulkan.exe` uses the graphics card. Experimental, not tried on real hardware yet
+- `flux2-app-vulkan.exe` uses the graphics card. Tried on an NVIDIA GTX 1080 Ti: about 11 s for a new 512x512 image
+  with the model loaded
 
 The window title says which version it is, and the text at the bottom says what is really used, for example
 "Running on GPU: NVIDIA GeForce RTX 4070". The graphics card version falls back to the CPU if it finds no graphics card.
@@ -36,6 +37,18 @@ Put it in a folder of its own. On first use it downloads the model (16 GB, 24 GB
 Results are saved to the `output` folder next to it. Windows may warn about an unknown publisher because the file is
 not signed: *More info*, *Run anyway*.
 
+## Mac app
+
+The same program for Macs with Apple silicon (M1 or later) and macOS 13.3 or later: `flux2-app-mac.zip`, which
+releases after v1.0.3 contain. It runs on the graphics chip with Metal. New, not tried on a real Mac yet.
+
+Unpack it and move the app to *Applications*. It is not signed by a registered developer, so macOS refuses to open it at
+first: try to open it once, then press *Open Anyway* in *System Settings > Privacy & Security*.
+
+On first use it downloads the model (16 GB, 24 GB of free disk space needed, 8 GB kept) to
+`~/Library/Application Support/FLUX.2 klein`. Results are saved to `~/Pictures/FLUX.2 klein`. 16 GB of memory are
+recommended. For less, make a smaller model with `flux2-convert` (see below) and pick it with *Choose model*.
+
 ## Build
 
 ```bash
@@ -48,8 +61,8 @@ cmake --build build -j --config Release
 Metal is enabled by default on macOS. For other GPUs, add an option to the first `cmake` command:
 `-DGGML_CUDA=ON` for NVIDIA, or `-DGGML_VULKAN=ON` for most others.
 
-Tested so far: CPU (x86-64 Linux), and Vulkan on a software driver, where only `--no-flash-attn` works. Metal, CUDA and
-real Vulkan hardware use the same code through ggml but have not been tried yet.
+Tested so far: CPU (x86-64 Linux and Windows), and Vulkan on an NVIDIA GTX 1080 Ti and on a software driver, where only
+`--no-flash-attn` works. Metal and CUDA use the same code through ggml but have not been tried on real hardware yet.
 
 ## Get the model
 
