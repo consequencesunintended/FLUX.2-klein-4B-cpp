@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.15)
 if (APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
-    set(CMAKE_OSX_DEPLOYMENT_TARGET 13.0 CACHE STRING "Oldest macOS version to support")
+    set(CMAKE_OSX_DEPLOYMENT_TARGET 13.3 CACHE STRING "Oldest macOS version to support")
 endif()
 project(flux2.cpp C CXX)
 

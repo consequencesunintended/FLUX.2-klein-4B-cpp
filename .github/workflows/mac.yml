@@ -47,8 +47,9 @@ jobs:
         run: |
           mkdir shots
           FLUX2_APP_TEST=$PWD/shots FLUX2_APP_PHOTO=$PWD/docs/example.jpg \
-            perl -e 'alarm 60; exec @ARGV' "dist/FLUX.2 klein.app/Contents/MacOS/FLUX.2 klein"
+            perl -e 'alarm 60; exec { $ARGV[0] } @ARGV or die "cannot start: $!"' "dist/FLUX.2 klein.app/Contents/MacOS/FLUX.2 klein"
           ls -l shots
+          test -s shots/start.png
       - uses: actions/upload-artifact@v4
         with:
           name: flux2-app-mac
@@ -98,8 +99,10 @@ jobs:
           mv q4_k.gguf "$HOME/Library/Application Support/FLUX.2 klein/"
           ditto -x -k flux2-app-mac.zip .
           FLUX2_APP_TEST=$PWD/shots FLUX2_APP_PHOTO=$PWD/docs/example.jpg \
-            perl -e 'alarm 3000; exec @ARGV' "FLUX.2 klein.app/Contents/MacOS/FLUX.2 klein"
+            perl -e 'alarm 3000; exec { $ARGV[0] } @ARGV or die "cannot start: $!"' "FLUX.2 klein.app/Contents/MacOS/FLUX.2 klein"
           ls -l "$HOME/Pictures/FLUX.2 klein"
+          for f in start load create edit unload; do test -s shots/$f.png; done
+          test "$(ls "$HOME/Pictures/FLUX.2 klein/"*.png | wc -l)" -eq 2
           cp "$HOME/Pictures/FLUX.2 klein/"*.png shots/
       - uses: actions/upload-artifact@v4
         if: always()
