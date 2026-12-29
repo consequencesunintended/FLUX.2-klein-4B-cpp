@@ -409,6 +409,18 @@ void flux2_context::load_all() {
 // ---------------------------------------------------------------------------------------------------------------------
 // graph helpers
 
+// The computation failed on the GPU, which cannot be used again with this context
+struct gpu_error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+#ifdef __APPLE__
+// Splits the work for the GPU after these operations, so that no part is so long that macOS stops it
+static bool split_after(ggml_tensor * t, bool ask, void *) {
+    return !ask || t->op == GGML_OP_FLASH_ATTN_EXT || t->op == GGML_OP_IM2COL;
+}
+#endif
+
 // A graph together with the data of its inputs
 struct graph {
     ggml_context_ptr                                    mem;
@@ -448,6 +460,9 @@ struct graph {
             }
         }
         if (ggml_backend_sched_graph_compute(c.sched.get(), gf) != GGML_STATUS_SUCCESS) {
+            if (c.backends.size() > 1) {
+                throw gpu_error("the GPU stopped the computation");
+            }
             fail("computation failed");
         }
         result.resize(ggml_nelements(out));
@@ -798,6 +813,16 @@ static latents denoise(const flux2_context & c, const std::vector<float> & text,
 // ---------------------------------------------------------------------------------------------------------------------
 // VAE. Feature maps are [width, height, channels]
 
+// The convolution of the Metal backend is a plain loop that does not use the matrix hardware, and macOS stops the GPU if
+// a single operation takes too long. So convolutions are computed there as matrix multiplications of limited size
+#ifndef FLUX2_CONV_STRIPS
+#ifdef __APPLE__
+#define FLUX2_CONV_STRIPS 1
+#else
+#define FLUX2_CONV_STRIPS 0
+#endif
+#endif
+
 struct vae_builder {
     const weights & w;
     ggml_context *  ctx;
@@ -806,9 +831,36 @@ struct vae_builder {
 
     ggml_tensor * per_channel(ggml_tensor * t) { return ggml_reshape_3d(ctx, t, 1, 1, t->ne[0]); }
 
+    // Output rows [begin, end) of a convolution. x already has the padding at the top and bottom
+    ggml_tensor * conv_rows(ggml_tensor * k, ggml_tensor * x, int stride, int p, int64_t begin, int64_t end,
+                            int64_t step) {
+        if (end - begin > step) {
+            const int64_t mid = begin + (end - begin + 2 * step - 1) / (2 * step) * step;
+            return ggml_concat(ctx, conv_rows(k, x, stride, p, begin, mid, step), conv_rows(k, x, stride, p, mid, end, step), 1);
+        }
+        const int64_t kw = k->ne[0], kh = k->ne[1], in = k->ne[2], out = k->ne[3];
+        x = ggml_cont(ctx, ggml_view_3d(ctx, x, x->ne[0], (end - begin - 1) * stride + kh, in, x->nb[1], x->nb[2],
+                                        begin * stride * x->nb[1]));
+        x = ggml_im2col(ctx, k, x, stride, stride, p, 0, 1, 1, true, GGML_TYPE_F32); // [kw * kh * in, width, rows]
+        const int64_t width = x->ne[1];
+        x = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, k, kw * kh * in, out), ggml_reshape_2d(ctx, x, kw * kh * in, width * (end - begin)));
+        ggml_prec_set_acc(x, GGML_PREC_F32);
+        return ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_transpose(ctx, x)), width, end - begin, out);
+    }
+
     ggml_tensor * conv(const std::string & name, ggml_tensor * x, int stride = 1, int pad = -1) {
         ggml_tensor * k = w.get(name + ".weight");
         const int     p = pad >= 0 ? pad : (int) k->ne[0] / 2;
+        if (align && FLUX2_CONV_STRIPS) {
+            const int64_t width = (x->ne[0] + 2 * p - k->ne[0]) / stride + 1, rows = (x->ne[1] + 2 * p - k->ne[1]) / stride + 1;
+            const int64_t row_inputs = width * k->ne[0] * k->ne[1] * k->ne[2]; // unfolded input of one output row
+            // at most 20 billion multiplications and 256 MB at a time
+            const int64_t step = std::max<int64_t>(1, std::min<int64_t>(20000000000 / (row_inputs * k->ne[3]), (64 << 20) / row_inputs));
+            if (p > 0) {
+                x = ggml_pad_ext(ctx, x, 0, 0, p, p, 0, 0, 0, 0);
+            }
+            return ggml_add(ctx, conv_rows(k, x, stride, p, 0, rows, step), per_channel(w.get(name + ".bias")));
+        }
         // The Vulkan backend computes blocks of up to 256 output pixels, and can be much slower if they do
         // not divide the image. Zeros on the right and at the bottom, where the convolution assumes zeros anyway, make
         // the size fit without changing the result. They are cut off again.
@@ -1000,6 +1052,10 @@ static void handle_error(flux2_context & c, const std::exception & e) {
         return;
     }
     emit_log(c.params, std::string("flux2: error: ") + e.what() + "\n");
+    if (dynamic_cast<const gpu_error *>(&e)) {
+        c.gpu_lost = true;
+        return;
+    }
     if (c.sched) {
         ggml_backend_sched_reset(c.sched.get());
         if (!c.params.keep_loaded) {
@@ -1177,6 +1233,11 @@ flux2_context * flux2_init(const char * model_path, flux2_context_params params)
             list.push_back(b.get());
         }
         c->sched.reset(ggml_backend_sched_new(list.data(), nullptr, (int) list.size(), MAX_NODES, false, true));
+#ifdef __APPLE__
+        if (list.size() > 1) {
+            ggml_backend_sched_set_eval_callback(c->sched.get(), split_after, nullptr);
+        }
+#endif
         const char * device = ggml_backend_dev_description(ggml_backend_get_device(list[0]));
         if (list.size() > 1) {
             c->log("using GPU: %s\n", device);

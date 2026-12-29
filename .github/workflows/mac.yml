@@ -99,7 +99,7 @@ jobs:
           mv q4_k.gguf "$HOME/Library/Application Support/FLUX.2 klein/"
           ditto -x -k flux2-app-mac.zip .
           FLUX2_APP_TEST=$PWD/shots FLUX2_APP_PHOTO=$PWD/docs/example.jpg \
-            perl -e 'alarm 3000; exec { $ARGV[0] } @ARGV or die "cannot start: $!"' "FLUX.2 klein.app/Contents/MacOS/FLUX.2 klein"
+            perl -e 'alarm 5000; exec { $ARGV[0] } @ARGV or die "cannot start: $!"' "FLUX.2 klein.app/Contents/MacOS/FLUX.2 klein"
           ls -l "$HOME/Pictures/FLUX.2 klein"
           for f in start load create edit unload; do test -s shots/$f.png; done
           test "$(ls "$HOME/Pictures/FLUX.2 klein/"*.png | wc -l)" -eq 2

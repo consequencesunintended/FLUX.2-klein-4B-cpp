@@ -216,6 +216,10 @@ static void on_log(const char * text, void *) {
     static const char prefix[] = "flux2: error: ";
     int               step = 0, steps = 0;
     g_log.read_times(text);
+    if (getenv("FLUX2_APP_TEST")) {
+        printf("%s", text);
+        fflush(stdout);
+    }
     if (s.rfind(prefix, 0) == 0) {
         g_log.error = s.substr(strlen(prefix));
         while (!g_log.error.empty() && g_log.error.back() == '\n') {
@@ -277,7 +281,12 @@ static void generate(const std::string & model, const std::string & prompt, imag
     }
     flux2_image img = {};
     if (!flux2_generate(ctx, &p, &img)) {
-        throw std::runtime_error(g_log.error.empty() ? "unknown error" : g_log.error);
+        const std::string error = g_log.error.empty() ? "unknown error" : g_log.error;
+        if (flux2_gpu_lost(ctx)) {
+            g_ctx.reset(); // cannot be used any more, the next image starts with a new one
+            throw std::runtime_error(error + ". Please try again, with a smaller size if it happens repeatedly");
+        }
+        throw std::runtime_error(error);
     }
     std::unique_ptr<flux2_image, void (*)(flux2_image *)> guard(&img, flux2_image_free);
 
@@ -637,6 +646,7 @@ static NSStackView * row(NSArray<NSView *> * views) {
         [self snapshot:last];
     }
     if (failed || _test.count == 0) {
+        g_ctx.reset();
         exit(failed ? 1 : 0);
     }
     last = _test.firstObject;
