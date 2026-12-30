@@ -414,10 +414,12 @@ struct gpu_error : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+static const char * CONV_NAME = "conv";
+
 #ifdef __APPLE__
 // Splits the work for the GPU after these operations, so that no part is so long that macOS stops it
 static bool split_after(ggml_tensor * t, bool ask, void *) {
-    return !ask || t->op == GGML_OP_FLASH_ATTN_EXT || t->op == GGML_OP_IM2COL;
+    return !ask || t->op == GGML_OP_FLASH_ATTN_EXT || strcmp(t->name, CONV_NAME) == 0;
 }
 #endif
 
@@ -813,13 +815,14 @@ static latents denoise(const flux2_context & c, const std::vector<float> & text,
 // ---------------------------------------------------------------------------------------------------------------------
 // VAE. Feature maps are [width, height, channels]
 
-// The convolution of the Metal backend is a plain loop that does not use the matrix hardware, and macOS stops the GPU if
-// a single operation takes too long. So convolutions are computed there as matrix multiplications of limited size
-#ifndef FLUX2_CONV_STRIPS
+// The convolution, im2col and group norm of the Metal backend are slow: a plain loop, tiny threadgroups and too few
+// threads. macOS also stops the GPU if a single operation takes too long. So the VAE is built there from matrix
+// multiplications of limited size and ggml_norm
+#ifndef FLUX2_VAE_MATMUL
 #ifdef __APPLE__
-#define FLUX2_CONV_STRIPS 1
+#define FLUX2_VAE_MATMUL 1
 #else
-#define FLUX2_CONV_STRIPS 0
+#define FLUX2_VAE_MATMUL 0
 #endif
 #endif
 
@@ -828,38 +831,50 @@ struct vae_builder {
     ggml_context *  ctx;
     bool            flash;
     bool            align; // see conv()
+    bool            matmul = FLUX2_VAE_MATMUL == 2 || (align && FLUX2_VAE_MATMUL); // 2: also on the CPU, for tests
 
     ggml_tensor * per_channel(ggml_tensor * t) { return ggml_reshape_3d(ctx, t, 1, 1, t->ne[0]); }
 
-    // Output rows [begin, end) of a convolution. x already has the padding at the top and bottom
-    ggml_tensor * conv_rows(ggml_tensor * k, ggml_tensor * x, int stride, int p, int64_t begin, int64_t end,
-                            int64_t step) {
+    // Output rows [begin, end) of a convolution as [channels, width, rows], for a padded x: [channels, width, height] and
+    // k: [channels, kernel width, kernel height, output channels]
+    ggml_tensor * conv_rows(ggml_tensor * k, ggml_tensor * x, int stride, int64_t begin, int64_t end, int64_t step) {
         if (end - begin > step) {
             const int64_t mid = begin + (end - begin + 2 * step - 1) / (2 * step) * step;
-            return ggml_concat(ctx, conv_rows(k, x, stride, p, begin, mid, step), conv_rows(k, x, stride, p, mid, end, step), 1);
+            return ggml_concat(ctx, conv_rows(k, x, stride, begin, mid, step), conv_rows(k, x, stride, mid, end, step), 2);
         }
-        const int64_t kw = k->ne[0], kh = k->ne[1], in = k->ne[2], out = k->ne[3];
-        x = ggml_cont(ctx, ggml_view_3d(ctx, x, x->ne[0], (end - begin - 1) * stride + kh, in, x->nb[1], x->nb[2],
-                                        begin * stride * x->nb[1]));
-        x = ggml_im2col(ctx, k, x, stride, stride, p, 0, 1, 1, true, GGML_TYPE_F32); // [kw * kh * in, width, rows]
-        const int64_t width = x->ne[1];
-        x = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, k, kw * kh * in, out), ggml_reshape_2d(ctx, x, kw * kh * in, width * (end - begin)));
-        ggml_prec_set_acc(x, GGML_PREC_F32);
-        return ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_transpose(ctx, x)), width, end - begin, out);
+        const int64_t n = k->ne[0] * k->ne[1], width = (x->ne[1] - k->ne[1]) / stride + 1;
+        ggml_tensor * sum = nullptr;
+        for (int64_t row = 0; row < k->ne[2]; row++) {
+            // The channels of neighboring pixels follow each other in memory. So the input of each output pixel can be
+            // read in place, as rows that overlap. ggml only lets views have such a shape if it is set afterwards
+            ggml_tensor * in = ggml_view_1d(ctx, x, n, (begin * stride + row) * x->nb[2]);
+            in->ne[1] = width;
+            in->ne[2] = end - begin;
+            in->nb[1] = stride * x->nb[1];
+            in->nb[2] = stride * x->nb[2];
+            in->nb[3] = in->nb[2] * in->ne[2];
+            ggml_tensor * y = ggml_mul_mat(ctx, ggml_view_2d(ctx, k, n, k->ne[3], k->nb[3], row * k->nb[2]), in);
+            ggml_prec_set_acc(y, GGML_PREC_F32);
+            ggml_set_name(y, CONV_NAME);
+            sum = sum ? ggml_add(ctx, sum, y) : y;
+        }
+        return sum;
     }
 
     ggml_tensor * conv(const std::string & name, ggml_tensor * x, int stride = 1, int pad = -1) {
         ggml_tensor * k = w.get(name + ".weight");
         const int     p = pad >= 0 ? pad : (int) k->ne[0] / 2;
-        if (align && FLUX2_CONV_STRIPS) {
+        if (matmul) {
             const int64_t width = (x->ne[0] + 2 * p - k->ne[0]) / stride + 1, rows = (x->ne[1] + 2 * p - k->ne[1]) / stride + 1;
-            const int64_t row_inputs = width * k->ne[0] * k->ne[1] * k->ne[2]; // unfolded input of one output row
-            // at most 20 billion multiplications and 256 MB at a time
-            const int64_t step = std::max<int64_t>(1, std::min<int64_t>(20000000000 / (row_inputs * k->ne[3]), (64 << 20) / row_inputs));
+            // at most 50 billion multiplications at a time
+            const int64_t step = std::max<int64_t>(1, 50000000000 / (width * k->ne[0] * k->ne[2] * k->ne[3]));
             if (p > 0) {
-                x = ggml_pad_ext(ctx, x, 0, 0, p, p, 0, 0, 0, 0);
+                x = ggml_pad_ext(ctx, x, p, p, p, p, 0, 0, 0, 0);
             }
-            return ggml_add(ctx, conv_rows(k, x, stride, p, 0, rows, step), per_channel(w.get(name + ".bias")));
+            x = ggml_cont(ctx, ggml_permute(ctx, x, 1, 2, 0, 3));
+            k = ggml_cont(ctx, ggml_permute(ctx, k, 1, 2, 0, 3));
+            x = ggml_add(ctx, conv_rows(k, x, stride, 0, rows, step), w.get(name + ".bias"));
+            return ggml_cont(ctx, ggml_permute(ctx, x, 2, 0, 1, 3));
         }
         // The Vulkan backend computes blocks of up to 256 output pixels, and can be much slower if they do
         // not divide the image. Zeros on the right and at the bottom, where the convolution assumes zeros anyway, make
@@ -887,7 +902,12 @@ struct vae_builder {
     }
 
     ggml_tensor * norm(const std::string & name, ggml_tensor * x) {
-        x = ggml_group_norm(ctx, x, 32, NORM_EPS);
+        if (matmul) {
+            ggml_tensor * groups = ggml_reshape_2d(ctx, x, ggml_nelements(x) / 32, 32);
+            x = ggml_reshape_3d(ctx, ggml_norm(ctx, groups, NORM_EPS), x->ne[0], x->ne[1], x->ne[2]);
+        } else {
+            x = ggml_group_norm(ctx, x, 32, NORM_EPS);
+        }
         x = ggml_mul(ctx, x, per_channel(w.get(name + ".weight")));
         return ggml_add(ctx, x, per_channel(w.get(name + ".bias")));
     }
